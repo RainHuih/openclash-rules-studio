@@ -914,7 +914,10 @@ body[data-darkmode="false"] .rules-studio {
 }
 .rs-hit-badge, .rs-shadow-badge {
   padding: 0.18rem 0.55rem; border-radius: 999px;
-  font-size: 0.72rem; font-weight: 700; white-space: nowrap;
+  font-size: 0.72rem; font-weight: 700;
+  /* Visible text carries the meaning; let it wrap instead of
+     clipping on narrow screens. */
+  white-space: normal; overflow-wrap: anywhere; text-align: center;
 }
 .rs-hit-badge { background: var(--rs-accent-soft); color: var(--rs-accent-strong); }
 .rs-shadow-badge {
@@ -946,6 +949,8 @@ body[data-darkmode="false"] .rules-studio {
   background: var(--rs-bg); box-shadow: var(--rs-shadow);
 }
 .rs-backup-info { display: grid; gap: 0.1rem; min-width: 0; }
+/* Stale rows (list loading/failed, restore in flight) read as inert. */
+.rs-backup-row:has(.rs-row-actions button:disabled) { opacity: 0.65; }
 .rs-backup-diff {
   max-height: 55vh; overflow: auto; margin: 0;
   padding: 0.8rem; border: 1px solid var(--rs-border);

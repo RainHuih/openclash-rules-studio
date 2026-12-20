@@ -44,7 +44,8 @@ test("rule stats matching normalises Mihomo type spelling and domain case", () =
   const counts = matchRuleStats(rules, stats);
   assert.equal(counts.get("r1"), 5);
   assert.equal(counts.get("r2"), 3);
-  assert.equal(counts.get("r3"), 1);
+  // Disabled rules never show borrowed current connections.
+  assert.equal(counts.has("r3"), false);
   assert.equal(counts.has("r4"), false);
   assert.equal(
     normalizeRuleStatsKey("DOMAIN-SUFFIX", "Example.com."),
@@ -61,8 +62,8 @@ test("unavailable or malformed rule stats hide all badges", () => {
   assert.equal(matchRuleStats(rules, { available: false }).size, 0);
   assert.equal(matchRuleStats(rules, null).size, 0);
   assert.equal(matchRuleStats(rules, { available: true }).size, 0);
-  assert.equal(hitBadgeText(1), "1 hit");
-  assert.equal(hitBadgeText(7), "7 hits");
+  assert.equal(hitBadgeText(1), "1 current connection");
+  assert.equal(hitBadgeText(7), "7 current connections");
 });
 
 test("shadow badge follows rule ids and current positions", () => {
@@ -70,16 +71,16 @@ test("shadow badge follows rule ids and current positions", () => {
     index: 1, shadowed_by: 0, code: "shadowed_rule",
     message: "shadowed", id: "r2", shadowed_by_id: "r1"
   }];
-  assert.equal(shadowBadgeFor(rules[1], 1, rules, warnings).text, "⚠ Shadowed by #1");
+  assert.equal(shadowBadgeFor(rules[1], 1, rules, warnings).text, "⚠ Shadowed by #1 — never matches");
   // Reordered: badge stays on r2, number follows r1's new position.
   const reordered = [rules[2], rules[1], rules[0]];
-  assert.equal(shadowBadgeFor(rules[1], 1, reordered, warnings).text, "⚠ Shadowed by #3");
+  assert.equal(shadowBadgeFor(rules[1], 1, reordered, warnings).text, "⚠ Shadowed by #3 — never matches");
   // Shadowing rule deleted: badge disappears.
   assert.equal(shadowBadgeFor(rules[1], 0, [rules[1]], warnings), null);
   assert.equal(shadowBadgeFor(rules[0], 0, rules, warnings), null);
   // Index fallback for warnings without ids.
   const legacy = [{ index: 1, shadowed_by: 0, message: "m" }];
-  assert.equal(shadowBadgeFor(rules[1], 1, rules, legacy).text, "⚠ Shadowed by #1");
+  assert.equal(shadowBadgeFor(rules[1], 1, rules, legacy).text, "⚠ Shadowed by #1 — never matches");
 });
 
 test("batch operations mutate only selected rules", () => {
@@ -169,6 +170,25 @@ test("provider health line formats freshness, entries and stale state", () => {
       now
     ),
     { text: "1 entry", stale: false }
+  );
+  // A truncated scan shows the count as a lower bound, and an
+  // unscanned provider says the count is unavailable.
+  assert.deepEqual(
+    providerHealthLine(
+      { name: "D", updated_at: "2026-12-20T09:00:00Z", entries: 42,
+        stale: false, truncated: true },
+      now
+    ),
+    { text: "Updated 3h ago · 42+ entries", stale: false }
+  );
+  assert.deepEqual(
+    providerHealthLine(
+      { name: "E", updated_at: "2026-12-20T09:00:00Z", entries: null,
+        stale: false, truncated: true },
+      now
+    ),
+    { text: "Updated 3h ago · Entry count unavailable (scan limit)",
+      stale: false }
   );
   assert.equal(providerHealthLine(null, now), null);
   assert.equal(providerHealthByName([{ name: "A" }, { name: "" }, null]).size, 1);

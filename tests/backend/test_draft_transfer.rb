@@ -94,15 +94,84 @@ class DraftTransferTest < Minitest::Test
     refute provider.key?("url_redacted")
   end
 
+  # Export is stricter than public_draft: free-text fields pass
+  # through the text redactor, so credential-shaped ordinary
+  # values export masked. Identifiers that must round-trip
+  # (target, filter value, provider name) stay verbatim, as do
+  # ordinary free-text values with no credential shape.
   def test_export_known_ordinary_fields_round_trip_verbatim
     draft = synthetic_draft
-    draft["rules"].first["payload"] = "token=promo"
-    draft["rules"].first["note"] = "Token: Shopping"
+    draft["rules"].first["payload"] = "shopping.example"
+    draft["rules"].first["target"] = "Token: Shopping"
+    draft["rules"].first["note"] = "synthetic note"
+    draft["fake_ip_filters"].first["value"] = "token=promo"
 
-    rule = Transfer.export(draft)["draft"]["rules"].first
+    exported = Transfer.export(draft)
+    rule = exported["draft"]["rules"].first
 
-    assert_equal "token=promo", rule["payload"]
-    assert_equal "Token: Shopping", rule["note"]
+    assert_equal "shopping.example", rule["payload"]
+    assert_equal "Token: Shopping", rule["target"]
+    assert_equal "synthetic note", rule["note"]
+    assert_equal "token=promo",
+                 exported["draft"]["fake_ip_filters"].first["value"]
+  end
+
+  # Secrets pasted into note/options/payload, provider
+  # path/proxy/payload and filter comments must not leave in
+  # the export file.
+  def test_export_redacts_secrets_in_free_text_fields
+    draft = synthetic_draft
+    draft["rules"].first["note"] = "Authorization: Bearer #{SECRET}"
+    draft["rules"].first["options"] = ["no-resolve", "token=#{SECRET}"]
+    draft["rules"].first["payload"] = "https://example.com/?token=#{SECRET}"
+    provider = draft["providers"].first
+    provider["path"] = "./rule_provider/token/#{SECRET}/synthetic.yaml"
+    provider["proxy"] = "socks5://user:#{SECRET}@proxy.example:1080"
+    provider["payload"] = [
+      "DOMAIN-SUFFIX,example.com",
+      "DOMAIN,password=#{SECRET},DIRECT"
+    ]
+    draft["fake_ip_filters"].first["leading"] = ["# password: #{SECRET}"]
+
+    exported = Transfer.export(draft)
+
+    refute_includes JSON.generate(exported), SECRET
+    rule = exported["draft"]["rules"].first
+    assert_equal ["no-resolve", "token=[REDACTED]"], rule["options"]
+    provider = exported["draft"]["providers"].first
+    assert_equal "./rule_provider/token/[REDACTED]/synthetic.yaml",
+                 provider["path"]
+    assert_equal "DOMAIN-SUFFIX,example.com", provider["payload"].first
+  end
+
+  def test_export_reports_size_and_import_limit_flag
+    exported = Transfer.export(synthetic_draft)
+
+    assert_equal Transfer::IMPORT_LIMIT_BYTES,
+                 exported["import_limit_bytes"]
+    assert_equal false, exported["exceeds_import_limit"]
+    assert_equal JSON.pretty_generate(exported).bytesize,
+                 exported["size_bytes"]
+
+    big = synthetic_draft
+    big["rules"].first["payload"] =
+      "a" * (Transfer::IMPORT_LIMIT_BYTES + 1_000)
+    exported = Transfer.export(big)
+
+    assert_equal true, exported["exceeds_import_limit"]
+    assert_operator exported["size_bytes"], :>,
+                    Transfer::IMPORT_LIMIT_BYTES
+    assert_equal JSON.pretty_generate(exported).bytesize,
+                 exported["size_bytes"]
+  end
+
+  def test_import_rejects_duplicate_rule_ids
+    refute Transfer.import_shape_valid?(
+      "rules" => [{ "id" => "dup" }, { "id" => "dup" }]
+    )
+    assert Transfer.import_shape_valid?(
+      "rules" => [{ "id" => "a" }, { "id" => "b" }, {}, { "id" => "" }]
+    )
   end
 
   def test_export_is_json_safe_and_does_not_mutate_input

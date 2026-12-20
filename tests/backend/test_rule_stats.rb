@@ -43,7 +43,7 @@ class RuleStatsTest < Minitest::Test
   end
 
   def test_aggregate_empty_connections_is_available
-    assert_equal({available: true, total: 0, by_rule: []},
+    assert_equal({available: true, total: 0, truncated: false, by_rule: []},
                  RuleStats.aggregate({"connections" => []}))
   end
 
@@ -83,6 +83,95 @@ class RuleStatsTest < Minitest::Test
                  result[:by_rule].map { |row| row[:rule] }
   end
 
+  # Mihomo's rulePayload spelling need not match the draft spelling:
+  # "+.example.com", "Example.COM." and "example.com" are one rule.
+  def test_aggregate_normalizes_domain_payloads
+    result = RuleStats.aggregate({"connections" => [
+      connection("DOMAIN-SUFFIX", "+.example.com", 1, 2),
+      connection("DomainSuffix", "Example.COM.", 3, 4),
+      connection("DOMAIN-SUFFIX", "example.com", 5, 6),
+      connection("DOMAIN-KEYWORD", "Track", 1, 1),
+      connection("DOMAIN-KEYWORD", "track", 1, 1)
+    ]})
+
+    assert_equal 5, result[:total]
+    suffix = result[:by_rule].find { |row| row[:count] == 3 }
+    assert_equal "example.com", suffix[:rule].split(",", 2).last
+    assert_equal 9, suffix[:upload]
+    assert_equal 12, suffix[:download]
+    keyword = result[:by_rule].find { |row| row[:rule].include?("track") }
+    assert_equal 2, keyword[:count]
+  end
+
+  # CIDR host bits are masked, a bare address is a host route, and
+  # IPv6 spellings compress to one canonical form.
+  def test_aggregate_normalizes_cidr_payloads
+    result = RuleStats.aggregate({"connections" => [
+      connection("IP-CIDR", "192.0.2.1/24", 1, 0),
+      connection("IPCIDR", "192.0.2.0/24", 2, 0),
+      connection("IP-CIDR", "198.51.100.7", 4, 0),
+      connection("IP-CIDR", "198.51.100.7/32", 8, 0),
+      connection("IP-CIDR6", "2001:0db8:0000:0000:0000:0000:0000:0001/64", 16, 0),
+      connection("IP-CIDR6", "2001:db8::/64", 32, 0),
+      connection("IP-CIDR6", "2001:db8:0:0:0:0:0:1", 64, 0),
+      connection("IP-CIDR6", "2001:db8::1/128", 128, 0)
+    ]})
+
+    by_payload = result[:by_rule].map do |row|
+      [row[:rule].split(",", 2).last, row[:count], row[:upload]]
+    end
+    assert_equal [
+      ["192.0.2.0/24", 2, 3],
+      ["198.51.100.7/32", 2, 12],
+      ["2001:db8::/64", 2, 48],
+      ["2001:db8::1/128", 2, 192]
+    ], by_payload.sort
+  end
+
+  def test_aggregate_process_name_is_case_insensitive
+    result = RuleStats.aggregate({"connections" => [
+      connection("PROCESS-NAME", "Curl", 1, 2),
+      connection("ProcessName", "curl", 3, 4),
+      connection("PROCESS-NAME", "CURL", 5, 6)
+    ]})
+
+    assert_equal 1, result[:by_rule].length
+    assert_equal 3, result[:by_rule].first[:count]
+    assert_equal "curl", result[:by_rule].first[:rule].split(",", 2).last
+  end
+
+  def test_aggregate_keeps_unparseable_cidr_payload_verbatim
+    result = RuleStats.aggregate({"connections" => [
+      connection("IP-CIDR", "not-a-cidr", 1, 2),
+      connection("IP-CIDR", "192.0.2.0/33", 1, 2)
+    ]})
+    assert_equal %w[IP-CIDR,192.0.2.0/33 IP-CIDR,not-a-cidr],
+                 result[:by_rule].map { |row| row[:rule] }.sort
+  end
+
+  # Aggregation input is capped: connections past MAX_CONNECTIONS
+  # are not processed and the result says so, instead of doing
+  # unbounded work on a huge controller snapshot.
+  def test_aggregate_caps_connections_processed
+    over = Array.new(RuleStats::MAX_CONNECTIONS + 5) do
+      connection("DOMAIN-SUFFIX", "example.com", 1, 1)
+    end
+    result = RuleStats.aggregate({"connections" => over})
+    assert_equal true, result[:truncated]
+    assert_equal RuleStats::MAX_CONNECTIONS, result[:total]
+    assert_equal RuleStats::MAX_CONNECTIONS,
+                 result[:by_rule].first[:count]
+    assert_equal RuleStats::MAX_CONNECTIONS,
+                 result[:by_rule].first[:upload]
+
+    at_cap = Array.new(RuleStats::MAX_CONNECTIONS) do
+      connection("MATCH", "", 0, 0)
+    end
+    result = RuleStats.aggregate({"connections" => at_cap})
+    assert_equal false, result[:truncated]
+    assert_equal RuleStats::MAX_CONNECTIONS, result[:total]
+  end
+
   def test_fetch_with_callable_returning_body_or_hash
     seen_path = nil
     body = JSON.generate({"connections" => [
@@ -93,7 +182,7 @@ class RuleStatsTest < Minitest::Test
     assert_equal 1, result[:total]
 
     result = RuleStats.fetch(->(_path) { {"connections" => []} })
-    assert_equal({available: true, total: 0, by_rule: []}, result)
+    assert_equal({available: true, total: 0, truncated: false, by_rule: []}, result)
   end
 
   def test_fetch_with_response_like_and_non_200

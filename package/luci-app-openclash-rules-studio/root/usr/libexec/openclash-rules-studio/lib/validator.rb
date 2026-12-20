@@ -33,12 +33,26 @@ module OpenclashRulesStudio
     private
 
     def validate_rules(rules, targets, provider_names, groups_known, findings)
+      seen_ids = {}
       rules.each_with_index do |rule, index|
         path = "rules[#{index}]"
         type = rule["type"].to_s
         payload = rule["payload"].to_s
         target = rule["target"].to_s
         enabled = rule.fetch("enabled", true)
+
+        # Rule ids address rules in the UI (edit/delete/shadow
+        # badges); duplicates make one operation hit several
+        # rules. Save/import reject them outright, and validation
+        # flags a stored draft that already carries them. Missing
+        # or empty ids are not duplicates of each other.
+        rule_id = rule["id"].to_s
+        unless rule_id.empty?
+          if seen_ids[rule_id]
+            findings << finding("error", "#{path}.id", "duplicate_rule_id", "rule id is duplicated")
+          end
+          seen_ids[rule_id] = true
+        end
 
         unless FileEditor::MANAGED_RULE_TYPES.include?(type)
           findings << finding("error", "#{path}.type", "invalid_rule_type", "unsupported rule type")
@@ -182,6 +196,15 @@ module OpenclashRulesStudio
          !health_check["interval"].nil? &&
          !non_negative_number?(health_check["interval"])
         findings << finding("error", "#{path}.extra.health-check.interval", "invalid_extra", "provider health-check interval must be a non-negative finite number")
+      end
+      # Mihomo fetches the health-check URL itself, so it is the
+      # same SSRF surface as the provider URL and gets the same
+      # private-address check.
+      if health_check.is_a?(Hash) && health_check["url"] &&
+         !health_check["url"].to_s.empty?
+        validate_http_provider(
+          health_check["url"].to_s, "#{path}.extra.health-check", findings
+        )
       end
     end
 

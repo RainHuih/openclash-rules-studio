@@ -1,6 +1,17 @@
-import { request } from "./api.js?v=0.1.1-r21.1";
-import { createInitialState, draftNeedsSave, duplicateProviderName, hasUnsavedWork, isDraftEditAction, reduce } from "./state.js?v=0.1.1-r21.1";
-import { renderRulesWorkspace, ruleTypeOptions, targetOptions } from "./rules.js?v=0.1.1-r21.1";
+import { request } from "./api.js?v=0.1.1-r21.2";
+import { createInitialState, draftNeedsSave, duplicateProviderName, hasUnsavedWork, isDraftEditAction, reduce } from "./state.js?v=0.1.1-r21.2";
+import {
+  MAX_IMPORT_BYTES,
+  batchDeleteConfirmMessage,
+  batchFeedbackMessage,
+  exportConfirmMessage,
+  exportNotice,
+  filterRules,
+  renderRulesWorkspace,
+  ruleSignature,
+  ruleTypeOptions,
+  targetOptions
+} from "./rules.js?v=0.1.1-r21.2";
 import {
   buildRuleListPath,
   findRuleListConflict,
@@ -10,8 +21,8 @@ import {
   providerFormatOptions,
   providerTypeOptions,
   renderProvidersWorkspace
-} from "./providers.js?v=0.1.1-r21.1";
-import { renderFiltersWorkspace } from "./filters.js?v=0.1.1-r21.1";
+} from "./providers.js?v=0.1.1-r21.2";
+import { renderFiltersWorkspace } from "./filters.js?v=0.1.1-r21.2";
 import {
   createLibraryProvider,
   defaultLibraryDownloadProxy,
@@ -21,7 +32,7 @@ import {
   libraryVariants,
   renderLibraryWorkspace,
   suggestLibraryTarget
-} from "./library.js?v=0.1.1-r21.1";
+} from "./library.js?v=0.1.1-r21.2";
 import {
   applyRequestBody,
   canApply,
@@ -35,11 +46,11 @@ import {
   renderApplyReview,
   reviewState,
   syncReviewWithDraft
-} from "./review.js?v=0.1.1-r21.1";
-import { WORKSPACE_TABS, shouldLoadLibrary } from "./tabs.js?v=0.1.1-r21.1";
-import { renderAboutWorkspace } from "./about.js?v=0.1.1-r21.1";
-import { normalizeTestResult, renderTesterWorkspace } from "./tester.js?v=0.1.1-r21.1";
-import { backupDiffSummary, formatBackupTime, renderBackupsWorkspace } from "./backups.js?v=0.1.1-r21.1";
+} from "./review.js?v=0.1.1-r21.2";
+import { WORKSPACE_TABS, nextTabIndex, shouldLoadLibrary } from "./tabs.js?v=0.1.1-r21.2";
+import { renderAboutWorkspace } from "./about.js?v=0.1.1-r21.2";
+import { normalizeTestResult, renderTesterWorkspace } from "./tester.js?v=0.1.1-r21.2";
+import { backupDiffSummary, formatBackupTime, renderBackupsWorkspace } from "./backups.js?v=0.1.1-r21.2";
 
 const root = document.getElementById("rules-studio");
 const content = document.getElementById("rs-content");
@@ -76,20 +87,24 @@ function renderHeaderMeta() {
   if (draftStatus && draftLabel) {
     const [key, label] = state.loading
       ? ["loading", "Loading"]
-      : state.applying
-        ? ["applying", "Applying…"]
-        : saving
-          ? ["saving", "Saving…"]
-          : state.dirty
-            ? ["unsaved", "Unsaved changes"]
-            : state.revision
-              ? ["saved", "Draft saved"]
-              : ["live", "Live config"];
+      : loadFailed
+        ? ["unsaved", "Reload needed"]
+        : state.applying
+          ? ["applying", "Applying…"]
+          : importingDraft
+            ? ["applying", "Importing…"]
+            : saving
+              ? ["saving", "Saving…"]
+              : state.dirty
+                ? ["unsaved", "Unsaved changes"]
+                : state.revision
+                  ? ["saved", "Draft saved"]
+                  : ["live", "Live config"];
     draftStatus.dataset.state = key;
     draftLabel.textContent = label;
   }
   if (applyButton) {
-    applyButton.disabled = state.applying || state.loading;
+    applyButton.disabled = editLocked() || state.loading;
     applyButton.textContent = state.applying ? "Applying…" : "Apply changes";
     // Highlight while the draft differs from live (unsaved edits, or a
     // saved draft waiting to be applied).
@@ -98,7 +113,7 @@ function renderHeaderMeta() {
       Boolean((state.dirty || state.revision) && !state.applying && !state.loading)
     );
   }
-  if (discardButton) discardButton.disabled = state.applying || state.loading;
+  if (discardButton) discardButton.disabled = editLocked() || state.loading;
 }
 const apiBase = root?.dataset.api || "";
 const token = root?.dataset.token || "";
@@ -123,6 +138,18 @@ let providerHealthView = { phase: "idle", rows: [] };
 let backupsView = { phase: "idle", backups: [], error: null, restoringId: null, result: null };
 let selectMode = false;
 let selectedRuleIds = new Set();
+let bulkTarget = "";
+// Focus to restore after the re-render a select toggle triggers.
+let pendingSelectFocus = null;
+let pendingTabFocus = false;
+let tabScrollPending = true;
+// Set when a state load failed: the draft on screen may not match
+// the live config, so editing stays locked until a reload.
+let loadFailed = false;
+// Rule id -> type/payload signature at the last successful state
+// load; rules added/edited since are not live yet (hit badges).
+let loadedRuleSignatures = new Map();
+let dialogSeq = 0;
 // True while a draft import is in flight: autosave must not write
 // the pre-import local draft over the imported one.
 let importingDraft = false;
@@ -133,7 +160,30 @@ let saving = false;
 let autosaveTimer = null;
 let applyModal = null;
 
+// Editing is locked while an apply/restore/import runs (or after a
+// failed state load): an edit made then would be silently dropped
+// by the reload that follows, or saved over the imported draft.
+function editLocked() {
+  return state.applying || importingDraft ||
+    Boolean(backupsView.restoringId) || loadFailed;
+}
+
 function dispatch(action) {
+  if (editLocked() && isDraftEditAction(action.type)) {
+    state = reduce(state, {
+      type: "notice",
+      notice: {
+        level: "warning",
+        message: loadFailed
+          ? "Editing is locked because the workspace failed to load " +
+            "and may not match the live configuration. Reload the page."
+          : "Editing is locked while the current operation finishes; " +
+            "that change was not applied."
+      }
+    });
+    render();
+    return;
+  }
   if (action.type === "library-items-added" && !state.applying) {
     libraryView.selected = new Set();
   }
@@ -149,6 +199,14 @@ function dispatch(action) {
     // validation result, which no longer describes this draft.
     reviewGate.invalidate();
     review = invalidateValidation(review);
+    if (isDraftEditAction(action.type)) {
+      // Shadow warnings describe the draft as loaded; any edit,
+      // reorder or disable makes them stale. Clear them (and the
+      // hit counts) until the next state/stats load instead of
+      // showing badges for a draft that no longer exists.
+      state = { ...state, shadowWarnings: [] };
+      ruleStatsView = { phase: "idle", stats: null };
+    }
   }
   // Sync dirty/revision/applying into the review. An edit after a preview
   // marks it stale stickily: saving (dirty back to false, new revision) or
@@ -164,16 +222,34 @@ function dispatch(action) {
 // no manual Save step. A failed autosave surfaces as a notice and is
 // retried on the next edit or when Apply saves first.
 function scheduleAutosave() {
-  if (state.applying || state.loading || importingDraft) return;
+  if (editLocked() || state.loading) return;
   clearTimeout(autosaveTimer);
   autosaveTimer = setTimeout(() => {
     autosaveTimer = null;
-    if (state.applying || state.loading || importingDraft || !state.dirty) return;
+    if (editLocked() || state.loading || !state.dirty) return;
     saveDraft().catch((error) => {
       // Duplicate-provider rejection already dispatched its notice.
-      if (!/already exists/.test(error?.message || "")) reportError(error);
+      if (/already exists/.test(error?.message || "")) return;
+      dispatch({
+        type: "notice",
+        notice: {
+          level: "error",
+          message: `Autosave failed: ${describeError(error)} ` +
+            "Your edits are still unsaved; autosave retries on the " +
+            "next edit, and Apply saves first."
+        }
+      });
     });
   }, 800);
+}
+
+// After a failed restore/import the autosave timer that was cleared
+// for the operation must resume, or dirty edits sit unsaved until
+// the next keystroke. Only call when the draft on screen is still
+// the one that should be saved (not after a successful restore or
+// import whose reload failed).
+function resumeAutosaveIfDirty() {
+  if (state.dirty) scheduleAutosave();
 }
 
 function reportError(error) {
@@ -195,6 +271,12 @@ function render() {
   // provider test) used to be dropped here, so Test looked like a no-op.
   errorBox.hidden = !state.notice;
   errorBox.className = `rs-alert rs-alert-${state.notice?.level || "error"}`;
+  errorBox.setAttribute(
+    "role", state.notice?.level === "error" ? "alert" : "status"
+  );
+  errorBox.setAttribute(
+    "aria-live", state.notice?.level === "error" ? "assertive" : "polite"
+  );
   errorBox.textContent = state.notice?.message || "";
 
   if (state.loading) {
@@ -213,20 +295,39 @@ function render() {
   WORKSPACE_TABS.forEach(([id, label]) => {
     const button = document.createElement("button");
     button.type = "button";
+    button.dataset.tab = id;
     button.setAttribute("role", "tab");
     button.innerHTML = tabIcon(id);
     const tabLabel = document.createElement("span");
     tabLabel.textContent = label;
     button.appendChild(tabLabel);
-    button.setAttribute("aria-selected", state.activeTab === id ? "true" : "false");
-    button.addEventListener("click", () => selectTab(id));
+    const active = state.activeTab === id;
+    button.setAttribute("aria-selected", active ? "true" : "false");
+    // Roving tabindex: only the active tab is in the tab order;
+    // arrow keys move between tabs.
+    button.tabIndex = active ? 0 : -1;
+    button.addEventListener("click", () => selectTab(id, true));
     tabs.appendChild(button);
+  });
+  tabs.addEventListener("keydown", (event) => {
+    const current = WORKSPACE_TABS.findIndex(([id]) => id === state.activeTab);
+    const next = nextTabIndex(current, event.key, WORKSPACE_TABS.length);
+    if (next === null) return;
+    event.preventDefault();
+    selectTab(WORKSPACE_TABS[next][0], true);
   });
   content.appendChild(tabs);
 
   if (state.activeTab === "rules") {
     content.appendChild(renderRulesWorkspace(
-      { ...state, ruleStats: ruleStatsView.stats, selectMode, selectedRuleIds },
+      {
+        ...state,
+        ruleStats: ruleStatsView.stats,
+        loadedRuleSignatures,
+        selectMode,
+        selectedRuleIds,
+        bulkTarget
+      },
       ruleHandlers()
     ));
   } else if (state.activeTab === "test") {
@@ -250,10 +351,11 @@ function render() {
     placeholder.textContent = "Unknown workspace.";
     content.appendChild(placeholder);
   }
-  if (state.applying) {
-    // Global edit lock while an apply runs: workspace controls are
-    // disabled (tab navigation stays usable to watch progress), and
-    // reduce() drops any edit action that still slips through.
+  if (editLocked()) {
+    // Global edit lock while an apply/restore/import runs (or after
+    // a failed load): workspace controls are disabled (tab
+    // navigation stays usable to watch progress), and dispatch()
+    // rejects any edit action that still slips through.
     content.querySelectorAll("button, input, select, textarea").forEach((element) => {
       if (element.getAttribute("role") !== "tab") element.disabled = true;
     });
@@ -268,9 +370,40 @@ function render() {
     }
   }
   restoreFocus(searchWasFocused);
+  if (pendingSelectFocus) {
+    const { id, source } = pendingSelectFocus;
+    pendingSelectFocus = null;
+    const row = findRuleRow(id);
+    const target = source === "checkbox"
+      ? row?.querySelector(".rs-select-checkbox")
+      : row?.querySelector(".rs-rule-summary");
+    if (target && !target.disabled) target.focus();
+  }
+  const activeTabButton = [...tabs.querySelectorAll("[data-tab]")]
+    .find((button) => button.dataset.tab === state.activeTab);
+  if (tabScrollPending && activeTabButton) {
+    tabScrollPending = false;
+    // Keep the active tab visible in the horizontally scrolling
+    // tab bar on narrow screens without scrolling the page.
+    activeTabButton.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
+  if (pendingTabFocus && activeTabButton) {
+    pendingTabFocus = false;
+    activeTabButton.focus();
+  }
 }
 
-function selectTab(tab) {
+// Rule ids come from imported files and may contain quotes or other
+// selector-hostile characters: match by dataset value, never by
+// interpolating the id into a selector string.
+function findRuleRow(id) {
+  return [...content.querySelectorAll("[data-rule-id]")]
+    .find((row) => row.dataset.ruleId === String(id)) || null;
+}
+
+function selectTab(tab, focusTab = false) {
+  pendingTabFocus = focusTab;
+  tabScrollPending = true;
   const enteringLibrary = shouldLoadLibrary(state.activeTab, tab);
   state = reduce(state, { type: "tab-selected", tab });
   if (enteringLibrary) {
@@ -313,10 +446,17 @@ async function loadProviderHealth() {
   if (state.activeTab === "providers") render();
 }
 
-async function loadBackups() {
+async function loadBackups({ keepResult = false } = {}) {
   if (backupsView.phase === "loading") return;
-  backupsView = { ...backupsView, phase: "loading", error: null };
-  render();
+  // A reload (refresh or entering the tab) clears the previous
+  // restore result; only the reload right after a restore keeps it.
+  backupsView = {
+    ...backupsView,
+    phase: "loading",
+    error: null,
+    result: keepResult ? backupsView.result : null
+  };
+  if (state.activeTab === "backups") render();
   try {
     const response = await request("backups", {}, { base: apiBase, token, cache: "no-store" });
     backupsView = { ...backupsView, phase: "ready", backups: response.data?.backups || [] };
@@ -329,7 +469,12 @@ async function loadBackups() {
 function backupHandlers() {
   return {
     refresh: () => loadBackups(),
-    diff: (backup) => openBackupDiffDialog(backup),
+    diff: (backup) => {
+      // Stale rows (loading/error/restoring) have disabled buttons;
+      // guard here too so a queued click cannot open a stale diff.
+      if (backupsView.phase !== "ready" || backupsView.restoringId) return;
+      openBackupDiffDialog(backup);
+    },
     restore: (backup) => openBackupRestoreDialog(backup)
   };
 }
@@ -341,9 +486,9 @@ async function openBackupDiffDialog(backup) {
     <div class="rs-dialog-form">
       <header class="rs-dialog-header">
         <h3>Backup diff</h3>
-        <p class="rs-muted" data-diff-summary>Loading diff\u2026</p>
+        <p class="rs-muted" data-diff-summary role="status" aria-live="polite">Loading diff\u2026</p>
       </header>
-      <div class="rs-dialog-body">
+      <div class="rs-dialog-body" aria-live="polite">
         <pre class="rs-backup-diff" data-diff-body hidden></pre>
       </div>
       <footer class="rs-dialog-actions">
@@ -374,7 +519,7 @@ async function openBackupDiffDialog(backup) {
 }
 
 function openBackupRestoreDialog(backup) {
-  if (state.applying || backupsView.restoringId) return;
+  if (editLocked() || backupsView.phase !== "ready") return;
   const dialog = document.createElement("dialog");
   dialog.className = "rs-dialog";
   dialog.innerHTML = `
@@ -411,23 +556,25 @@ function openBackupRestoreDialog(backup) {
 }
 
 async function restoreBackup(backup) {
-  if (state.applying || backupsView.restoringId) return;
-  // Settle any pending autosave first so the draft revision the
-  // backend binds is the one the user just confirmed discarding.
-  clearTimeout(autosaveTimer);
-  autosaveTimer = null;
-  if (savePromise) {
-    try { await savePromise; } catch { /* restore proceeds; backend re-checks */ }
-  }
+  if (editLocked() || backupsView.phase !== "ready") return;
+  // Lock synchronously, before settling any pending autosave, so a
+  // concurrent restore/apply/edit cannot slip into that window.
   backupsView = { ...backupsView, restoringId: backup.id, result: null };
   review = reviewState({
     applying: true, phase: "applying", message: "Restoring backup\u2026"
   });
   dispatch({ type: "apply-started" });
-  let token = null;
+  clearTimeout(autosaveTimer);
+  autosaveTimer = null;
+  if (savePromise) {
+    try { await savePromise; } catch { /* restore proceeds; backend re-checks */ }
+  }
+  // Named applyToken, not token: a local `token` would shadow the
+  // CSRF token and send an empty one with the restore request.
+  let applyToken = null;
   try {
     const response = await request("backup-restore", { id: backup.id }, { base: apiBase, token });
-    token = response.data?.token || null;
+    applyToken = response.data?.token || null;
     if (response.data?.state === "success") {
       review = reviewState({ phase: "success", message: "Backup restored." });
     }
@@ -438,6 +585,7 @@ async function restoreBackup(backup) {
       review = reviewState();
       dispatch({ type: "apply-finished" });
       dispatch({ type: "notice", notice: { level: "error", message: describeError(error) } });
+      resumeAutosaveIfDirty();
       return;
     }
     // Ambiguous outcome: stay locked and let apply-status decide.
@@ -449,21 +597,38 @@ async function restoreBackup(backup) {
     render();
   }
   if (review.phase !== "success") {
-    review = await pollApplyUntilTerminal(token);
+    review = await pollApplyUntilTerminal(applyToken);
   }
   const success = review.phase === "success";
-  const message = success
-    ? "Backup restored."
-    : review.message || "Backup restore failed.";
-  backupsView = { ...backupsView, restoringId: null, result: message };
+  const failureMessage = review.message;
   review = reviewState();
   dispatch({ type: "apply-finished" });
-  if (success) await load();
+  let loaded = true;
+  if (success) {
+    // The restored config replaces the draft; a selection against
+    // the old draft must not carry over.
+    selectMode = false;
+    selectedRuleIds = new Set();
+    bulkTarget = "";
+    loaded = await load();
+  }
+  const message = success
+    ? loaded
+      ? "Backup restored."
+      : "Backup restored, but reloading the workspace failed. " +
+        "What is shown may not match the live configuration; " +
+        "reload the page before editing."
+    : failureMessage || "Backup restore failed.";
+  backupsView = { ...backupsView, restoringId: null, result: message };
   dispatch({
     type: "notice",
-    notice: { level: success ? "success" : "error", message }
+    notice: {
+      level: success && loaded ? "success" : "error",
+      message
+    }
   });
-  if (state.activeTab === "backups") loadBackups();
+  if (!success) resumeAutosaveIfDirty();
+  if (state.activeTab === "backups") loadBackups({ keepResult: true });
 }
 
 function providerHandlers() {
@@ -480,7 +645,7 @@ function testerHandlers() {
   return {
     queryChanged: (query) => { testerView = { ...testerView, query }; },
     test: async (query) => {
-      if (testerView.testing || state.applying) return;
+      if (testerView.testing || editLocked()) return;
       testerView = { query, testing: true, result: null, error: null };
       render();
       try {
@@ -526,9 +691,12 @@ function aboutHandlers() {
     cancelUpdate: () => {
       aboutView = { ...aboutView, confirmingUpdate: false };
       render();
+      // The dialog is rebuilt by render(); return focus to the
+      // button that opened it.
+      content.querySelector("[data-update-now]")?.focus();
     },
     confirmUpdate: async () => {
-      if (aboutView.updating) return;
+      if (aboutView.updating || editLocked()) return;
       aboutView = { ...aboutView, confirmingUpdate: false, updating: true, updateResult: null };
       render();
       try {
@@ -546,6 +714,8 @@ function aboutHandlers() {
         };
       }
       render();
+      (content.querySelector("[data-reload-page]") ||
+        content.querySelector("[data-check-update]"))?.focus();
     },
     reloadPage: () => window.location.reload()
   };
@@ -573,7 +743,7 @@ function libraryHandlers() {
 function filterHandlers() {
   return {
     edit: (filter) => {
-      if (state.applying) return;
+      if (editLocked()) return;
       const value = window.prompt("Fake-IP filter", filter.value)?.trim();
       if (!value || value === filter.value) return;
       dispatch({ type: "filter-edited", id: filter.id, value });
@@ -585,7 +755,7 @@ function filterHandlers() {
 }
 
 function openProviderDialog(provider = null) {
-  if (state.applying) return;
+  if (editLocked()) return;
   const dialog = document.createElement("dialog");
   dialog.className = "rs-dialog";
   dialog.innerHTML = `
@@ -726,7 +896,7 @@ function appendBeforeRuleOptions(container) {
 }
 
 function openRuleListDialog() {
-  if (state.applying) return;
+  if (editLocked()) return;
   const dialog = document.createElement("dialog");
   dialog.className = "rs-dialog rs-dialog-wide";
   dialog.innerHTML = `
@@ -957,7 +1127,7 @@ function openRuleListDialog() {
 }
 
 function openLibraryItemDialog(item) {
-  if (state.applying) return;
+  if (editLocked()) return;
   const variants = libraryVariants(item);
   const available = variants.find((variant) =>
     !isLibraryVariantInstalled(item, variant.id, state.draft.providers)
@@ -1134,7 +1304,7 @@ function openLibraryItemDialog(item) {
 }
 
 function openLibraryBatchDialog(items) {
-  if (state.applying) return;
+  if (editLocked()) return;
   if (!items.length) return;
   const dialog = document.createElement("dialog");
   dialog.className = "rs-dialog rs-dialog-wide rs-library-batch-dialog";
@@ -1310,17 +1480,26 @@ function ruleHandlers() {
     refresh: () => render(),
     toggleSelectMode: () => {
       selectMode = !selectMode;
-      if (!selectMode) selectedRuleIds = new Set();
+      if (!selectMode) {
+        selectedRuleIds = new Set();
+        bulkTarget = "";
+      }
       render();
     },
-    toggleSelected: (id) => {
+    toggleSelected: (id, source) => {
       selectedRuleIds = new Set(selectedRuleIds);
       if (selectedRuleIds.has(id)) selectedRuleIds.delete(id);
       else selectedRuleIds.add(id);
+      // The row is rebuilt by render(); restore focus to the
+      // control that was toggled instead of dropping it to <body>.
+      pendingSelectFocus = { id, source };
       render();
     },
+    bulkTargetChanged: (target) => {
+      bulkTarget = target;
+    },
     batch: (operation) => {
-      if (!selectedRuleIds.size) return;
+      if (!selectedRuleIds.size || editLocked()) return;
       if (operation.kind === "set-target" && !operation.target) {
         dispatch({
           type: "notice",
@@ -1328,12 +1507,27 @@ function ruleHandlers() {
         });
         return;
       }
-      if (operation.kind === "delete" &&
-          !window.confirm(`Delete ${selectedRuleIds.size} selected rules?`)) {
-        return;
+      if (operation.kind === "delete") {
+        const visibleIds = new Set(
+          filterRules(state.draft.rules, state.ruleQuery).map((rule) => rule.id)
+        );
+        const hidden = [...selectedRuleIds]
+          .filter((id) => !visibleIds.has(id)).length;
+        if (!window.confirm(
+          batchDeleteConfirmMessage(selectedRuleIds.size, hidden)
+        )) return;
       }
+      const count = selectedRuleIds.size;
+      const draftBefore = state.draft;
       // One dispatch = one draft mutation = one autosave.
       dispatch({ type: "rules-batch", ids: [...selectedRuleIds], operation });
+      const changed = state.draft !== draftBefore;
+      dispatch({
+        type: "notice",
+        notice: batchFeedbackMessage(operation, count, changed)
+      });
+      // Keep keyboard focus in the bulk bar after the re-render.
+      content.querySelector("[data-bulk-done]")?.focus();
     },
     exportDraft: () => exportDraft().catch(reportError),
     importDraft: (file) => importDraftFile(file).catch(reportError)
@@ -1341,15 +1535,28 @@ function ruleHandlers() {
 }
 
 async function exportDraft() {
+  if (editLocked()) return;
   // Export what is on screen: settle unsaved edits into the draft
   // first (the backend exports the saved draft or live config).
   await saveDraft();
   while (state.dirty) await saveDraft();
   const response = await request("draft-export", {}, { base: apiBase, token, cache: "no-store" });
-  const blob = new Blob(
-    [JSON.stringify(response.data, null, 2)],
-    { type: "application/json" }
-  );
+  const text = JSON.stringify(response.data, null, 2);
+  const blob = new Blob([text], { type: "application/json" });
+  // The export envelope reports its own size_bytes /
+  // import_limit_bytes / exceeds_import_limit; prefer those over
+  // the client-measured blob size (fallback for older envelopes).
+  // An export over the import limit cannot be re-imported, and
+  // the redaction scope is narrower than "secrets are redacted"
+  // (ordinary fields go as typed). Both are stated before the
+  // download, not discovered later.
+  if (!window.confirm(exportConfirmMessage(blob.size, response.data))) {
+    dispatch({
+      type: "notice",
+      notice: { level: "warning", message: "Export cancelled." }
+    });
+    return;
+  }
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;
@@ -1358,20 +1565,11 @@ async function exportDraft() {
   link.click();
   link.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
-  dispatch({
-    type: "notice",
-    notice: {
-      level: "success",
-      message: "Draft exported. Provider secrets are redacted in the file."
-    }
-  });
+  dispatch({ type: "notice", notice: exportNotice(blob.size, response.data) });
 }
 
-// The LuCI controller caps request bodies at 1 MiB.
-const MAX_IMPORT_BYTES = 950000;
-
 async function importDraftFile(file) {
-  if (state.applying || importingDraft) return;
+  if (editLocked()) return;
   if (file.size > MAX_IMPORT_BYTES) {
     dispatch({
       type: "notice",
@@ -1425,35 +1623,108 @@ async function importDraftFile(file) {
 }
 
 async function performDraftImport(parsed) {
+  if (editLocked()) return;
+  // Lock editing/apply/restore for the whole import: edits made
+  // while it runs would be silently replaced by the imported draft.
   importingDraft = true;
   clearTimeout(autosaveTimer);
   autosaveTimer = null;
+  render();
+  let failure = null;
+  let loaded = true;
+  let summary = {};
   try {
     if (savePromise) {
       try { await savePromise; } catch { /* import replaces the draft anyway */ }
     }
-    const response = await request("draft-import", { draft: parsed }, { base: apiBase, token });
-    const summary = response.data?.summary || {};
+    // Bind the import to the draft revision on screen (null = no
+    // saved draft), captured after any in-flight autosave settles
+    // so our own save does not look like a conflict. If a
+    // concurrent autosave or another tab moves the draft after
+    // this, the backend refuses with draft_revision instead of
+    // silently overwriting that newer draft.
+    const baseRevision = state.revision ?? null;
+    const response = await request(
+      "draft-import",
+      { draft: parsed, base_revision: baseRevision },
+      { base: apiBase, token }
+    );
+    summary = response.data?.summary || {};
     selectMode = false;
     selectedRuleIds = new Set();
-    await load();
-    dispatch({
-      type: "notice",
-      notice: {
-        level: "success",
-        message: `Draft imported (${summary.rules ?? 0} rules, ` +
-          `${summary.providers ?? 0} providers, ` +
-          `${summary.fake_ip_filters ?? 0} Fake-IP filters). ` +
-          "Live configuration unchanged."
-      }
-    });
+    bulkTarget = "";
+    loaded = await load();
+  } catch (error) {
+    failure = error;
   } finally {
     importingDraft = false;
   }
+  if (failure) {
+    if (failure.code === "draft_revision") {
+      // The draft moved after the import was confirmed (concurrent
+      // autosave or another tab): nothing was imported. Refresh
+      // the workspace to the latest draft so a retry binds to the
+      // new revision -- unless unsaved local edits are on screen,
+      // which a reload would discard; those stay put and the
+      // notice tells the user to reload before retrying. Autosave
+      // is not resumed against the stale revision either way.
+      const attemptedRefresh = !state.dirty;
+      const refreshed = attemptedRefresh ? await load() : false;
+      dispatch({
+        type: "notice",
+        notice: {
+          level: "error",
+          message: "Draft import stopped: the draft changed since " +
+            "you confirmed the import (a concurrent autosave or " +
+            "another tab saved first), so nothing was imported. " +
+            (refreshed
+              ? "The latest draft has been reloaded; review it, " +
+                "then retry the import if you still want to " +
+                "replace it."
+              : attemptedRefresh
+                ? "Reloading the latest draft failed; reload the " +
+                  "page before editing or retrying the import."
+                : "Your unsaved edits are still on screen but are " +
+                  "based on the older draft; reload the page to " +
+                  "load the latest draft before retrying the import.")
+        }
+      });
+      return;
+    }
+    dispatch({
+      type: "notice",
+      notice: {
+        level: "error",
+        message: `Draft import failed: ${describeError(failure)} ` +
+          "The current draft was not replaced."
+      }
+    });
+    // The import did not replace the draft, so dirty edits still
+    // need their autosave.
+    resumeAutosaveIfDirty();
+    return;
+  }
+  dispatch({
+    type: "notice",
+    notice: loaded
+      ? {
+          level: "success",
+          message: `Draft imported (${summary.rules ?? 0} rules, ` +
+            `${summary.providers ?? 0} providers, ` +
+            `${summary.fake_ip_filters ?? 0} Fake-IP filters). ` +
+            "Live configuration unchanged."
+        }
+      : {
+          level: "error",
+          message: "Draft imported, but reloading the workspace failed. " +
+            "What is shown may not match the imported draft or the " +
+            "live configuration; reload the page before editing."
+        }
+  });
 }
 
 function openRuleDialog(rule = null) {
-  if (state.applying) return;
+  if (editLocked()) return;
   const dialog = document.createElement("dialog");
   dialog.className = "rs-dialog";
   dialog.setAttribute("aria-modal", "true");
@@ -1519,7 +1790,30 @@ function openRuleDialog(rule = null) {
   dialog.querySelector('[name="payload"]').focus();
 }
 
+// Shared dialog wiring: aria-labelledby from the dialog heading,
+// focus trapped inside, and focus restored to the triggering
+// control on close (when it is still in the document and enabled;
+// re-renders during restore/import may have replaced it).
 function trapFocus(dialog) {
+  const trigger = document.activeElement;
+  const heading = dialog.querySelector("h3");
+  if (heading) {
+    if (!heading.id) heading.id = `rs-dialog-title-${++dialogSeq}`;
+    dialog.setAttribute("aria-labelledby", heading.id);
+  }
+  dialog.setAttribute("aria-modal", "true");
+  dialog.addEventListener("close", () => {
+    if (trigger?.isConnected && !trigger.disabled &&
+        typeof trigger.focus === "function") {
+      trigger.focus();
+    } else if (!document.activeElement ||
+        document.activeElement === document.body) {
+      // The trigger was replaced by a re-render (e.g. saving from a
+      // dialog): land on the active tab instead of nowhere, unless
+      // the save already restored focus to a row.
+      content.querySelector('[data-tab][aria-selected="true"]')?.focus();
+    }
+  });
   dialog.addEventListener("keydown", (event) => {
     if (event.key !== "Tab") return;
     const focusable = [...dialog.querySelectorAll("button, input, select, textarea, a[href], details > summary")].filter((element) => !element.disabled);
@@ -1544,7 +1838,7 @@ function restoreFocus(searchFocused) {
   // the rule row. When the search box holds focus, it keeps it.
   state = reduce(state, { type: "focus-restored" });
   if (searchFocused) return;
-  content.querySelector(`[data-rule-id="${ruleId}"] button`)?.focus();
+  findRuleRow(ruleId)?.querySelector(".rs-rule-summary")?.focus();
 }
 
 function refreshLibrary() {
@@ -1579,8 +1873,10 @@ function saveDraft() {
     // placeholder and saving it would overwrite the saved draft.
     return Promise.resolve(null);
   }
-  if (state.applying) {
-    return Promise.reject(new Error("Apply is in progress; saving is locked until it finishes"));
+  if (editLocked()) {
+    return Promise.reject(new Error(
+      "Saving is locked while the current operation finishes"
+    ));
   }
   const duplicate = duplicateProviderName(state.draft.providers);
   if (duplicate) {
@@ -1629,7 +1925,7 @@ function saveDraft() {
 // runs the apply (bound to the previewed revision). Cancel/Esc
 // before confirming applies nothing.
 function openApplyDialog() {
-  if (state.loading || state.applying || applyModal) return;
+  if (state.loading || editLocked() || applyModal) return;
   clearTimeout(autosaveTimer);
   autosaveTimer = null;
   const dialog = document.createElement("dialog");
@@ -1641,7 +1937,7 @@ function openApplyDialog() {
         <h3>Apply changes</h3>
         <p class="rs-muted">Validated and previewed automatically. Nothing is applied until you confirm.</p>
       </header>
-      <div class="rs-dialog-body" data-apply-body></div>
+      <div class="rs-dialog-body" data-apply-body aria-live="polite"></div>
       <footer class="rs-dialog-actions">
         <button type="button" data-apply-cancel class="cbi-button rs-btn rs-btn-ghost">Cancel</button>
         <button type="button" data-apply-confirm class="cbi-button cbi-button-apply rs-btn rs-btn-primary" disabled>Confirm apply</button>
@@ -1667,6 +1963,9 @@ function openApplyDialog() {
   dialog.addEventListener("close", () => {
     if (applyModal === modal) applyModal = null;
     dialog.remove();
+    // Opening the dialog cleared the autosave timer; if it closes
+    // without a successful apply, dirty edits still need saving.
+    if (!state.applying) resumeAutosaveIfDirty();
   });
   trapFocus(dialog);
   document.body.appendChild(dialog);
@@ -1835,6 +2134,7 @@ async function applyDraft() {
         message: describeError(error)
       });
       dispatch({ type: "apply-finished" });
+      resumeAutosaveIfDirty();
       return;
     }
     review = {
@@ -1857,27 +2157,41 @@ async function applyDraft() {
   // reload cannot discard unsaved edits. The reload also re-perceives
   // apply state, re-locking if an apply is in fact still running.
   dispatch({ type: "apply-finished" });
+  let loaded = true;
   if (review.phase === "success") {
     const message = review.message;
     review = reviewState();
-    await load();
+    loaded = await load();
     review = reviewState({ message });
   }
   dispatch({
     type: "notice",
-    notice: {
-      level: review.phase === "success" ? "success" : "error",
-      message: review.message
-    }
+    notice: loaded
+      ? {
+          level: review.phase === "success" ? "success" : "error",
+          message: review.message
+        }
+      : {
+          level: "error",
+          message: "Changes applied, but reloading the workspace failed. " +
+            "What is shown may not match the live configuration; " +
+            "reload the page before editing."
+        }
   });
+  if (review.phase !== "success") resumeAutosaveIfDirty();
 }
 
+// Returns true only when the workspace state was actually loaded.
+// Callers that just restored/imported/applied must not mask a load
+// failure with a success notice: the draft on screen may then not
+// match the live configuration, so editing locks until a reload.
 async function load() {
-  if (state.applying) return;
+  if (state.applying) return false;
   dispatch({ type: "loading" });
   try {
     const response = await request("state", {}, { base: apiBase, token });
     const data = response.data;
+    loadFailed = false;
     dispatch({
       type: "draft-loaded",
       draft: data.draft,
@@ -1886,12 +2200,23 @@ async function load() {
       groups: data.groups,
       shadowWarnings: data.shadow_warnings || []
     });
-    await perceiveApplyState();
+    loadedRuleSignatures = new Map(
+      state.draft.rules.map((rule) => [rule.id, ruleSignature(rule)])
+    );
+    const perceived = await perceiveApplyState();
     if (state.activeTab === "rules") loadRuleStats();
     if (state.activeTab === "providers") loadProviderHealth();
     if (state.activeTab === "backups") loadBackups();
+    return perceived !== false;
   } catch (error) {
-    reportError(error);
+    loadFailed = true;
+    dispatch({
+      type: "error",
+      message: `Failed to load the workspace: ${describeError(error)} ` +
+        "What is shown may not match the live configuration; " +
+        "editing is locked until you reload the page."
+    });
+    return false;
   }
 }
 
@@ -1919,14 +2244,23 @@ async function perceiveApplyState() {
     dispatch({ type: "apply-started" });
     review = await pollApplyUntilTerminal(status.token || null);
     dispatch({ type: "apply-finished" });
+    let loaded = true;
+    if (review.phase === "success") loaded = await load();
     dispatch({
       type: "notice",
-      notice: {
-        level: review.phase === "success" ? "success" : "error",
-        message: review.message
-      }
+      notice: loaded
+        ? {
+            level: review.phase === "success" ? "success" : "error",
+            message: review.message
+          }
+        : {
+            level: "error",
+            message: "The apply finished, but reloading the workspace " +
+              "failed. What is shown may not match the live " +
+              "configuration; reload the page before editing."
+          }
     });
-    if (review.phase === "success") await load();
+    return loaded;
   } else if (status?.journal_pending) {
     dispatch({
       type: "notice",
@@ -1941,8 +2275,8 @@ async function perceiveApplyState() {
 
 async function discardDraft() {
   if (state.loading) return;
-  if (state.applying) {
-    throw new Error("Apply is in progress; discarding is locked until it finishes");
+  if (editLocked()) {
+    throw new Error("Discarding is locked while the current operation finishes");
   }
   if (!window.confirm("Discard the saved draft and reload the live configuration?")) return;
   clearTimeout(autosaveTimer);
@@ -1955,12 +2289,26 @@ async function discardDraft() {
   if (savePromise) {
     try { await savePromise; } catch { /* discard proceeds below */ }
   }
-  if (state.applying) {
-    throw new Error("Apply is in progress; discarding is locked until it finishes");
+  if (editLocked()) {
+    throw new Error("Discarding is locked while the current operation finishes");
   }
   await request("discard-draft", { revision: state.revision }, { base: apiBase, token });
   review = reviewState();
-  await load();
+  selectMode = false;
+  selectedRuleIds = new Set();
+  bulkTarget = "";
+  const loaded = await load();
+  if (!loaded) {
+    dispatch({
+      type: "notice",
+      notice: {
+        level: "error",
+        message: "Draft discarded, but reloading the workspace failed. " +
+          "What is shown may not match the live configuration; " +
+          "reload the page before editing."
+      }
+    });
+  }
 }
 
 if (root && content) {

@@ -96,16 +96,58 @@ class BackupHistoryTest < Minitest::Test
                  History.list(@root).map { |entry| entry["id"] }
   end
 
-  def test_list_excludes_oversized_and_non_utf8_pairs
+  def test_list_excludes_oversized_pairs_by_stat
     oversized = make_backup("rules-studio-20261220T010203-0123abcd")
     File.truncate(
       File.join(oversized, "openclash_custom_rules.list"),
       History::MAX_RULES_BYTES + 1
     )
-    make_backup("rules-studio-20261220T010204-0123abcd",
-                rules: "bad \xFF bytes\n".b)
 
     assert_equal [], History.list(@root)
+  end
+
+  # Listing is metadata-only (lstat + metadata.json): it must not
+  # read/hash payloads, so a non-UTF-8 pair is listed by size
+  # while read still refuses it, and sha256 comes from the
+  # recorded before_digest -- or is nil without one -- never
+  # from hashing the pair during list.
+  def test_list_does_not_read_payloads
+    make_backup("rules-studio-20261220T010203-0123abcd",
+                rules: "bad \xFF bytes\n".b, metadata: :none)
+    recorded = "a" * 64
+    make_backup(
+      "rules-studio-20261220T010204-0123abcd",
+      metadata: JSON.generate(
+        "created_at" => "2026-12-20T01:02:04Z",
+        "before_digest" => recorded
+      )
+    )
+
+    entries = History.list(@root)
+    assert_equal 2, entries.length
+    by_id = entries.to_h { |entry| [entry["id"], entry] }
+    assert_nil by_id["rules-studio-20261220T010203-0123abcd"]["sha256"]
+    # The recorded digest is shown as recorded even though the
+    # payload does not hash to it: list does not verify (restore
+    # refuses the mismatch instead).
+    assert_equal recorded,
+                 by_id["rules-studio-20261220T010204-0123abcd"]["sha256"]
+    assert_nil History.read(@root, "rules-studio-20261220T010203-0123abcd")
+  end
+
+  def test_metadata_returns_parsed_hash_or_nil
+    make_backup("rules-studio-20261220T010203-0123abcd")
+    make_backup("rules-studio-20261220T010204-0123abcd", metadata: :none)
+    make_backup("rules-studio-20261220T010205-0123abcd",
+                metadata: "{not json")
+
+    metadata = History.metadata(@root, "rules-studio-20261220T010203-0123abcd")
+    assert_equal Digest::SHA256.hexdigest("rules-a\n\0filters-a\n"),
+                 metadata["before_digest"]
+    assert_nil History.metadata(@root, "rules-studio-20261220T010204-0123abcd")
+    assert_nil History.metadata(@root, "rules-studio-20261220T010205-0123abcd")
+    assert_nil History.metadata(@root, "../escape")
+    assert_nil History.metadata(@root, nil)
   end
 
   def test_list_caps_at_max_listed_newest

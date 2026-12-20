@@ -21,10 +21,10 @@ validation, a reviewed diff, and a health check.
 | Hit tester & fuzzy search | Test which rule a domain/IP would hit first (including provider entries), and fuzzy-search the draft rules by partial text |
 | Rule library | Browse the live blackmatrix7 Clash catalog, multi-select rule lists across pages, and import them into the draft with a suggested target group |
 | Self-update | Check for a newer GitHub release from the About tab and install it in one click |
-| Shadow detection | Flags rules that can never match because an earlier rule already covers them (duplicates, broader suffix/keyword/CIDR, anything after `MATCH`) |
-| Hit statistics | Aggregates live Mihomo connections by matched rule with connection counts and byte totals |
+| Shadow detection | Flags managed rules that can never match because an earlier rule already covers them (duplicates, broader suffix/keyword/CIDR, managed rules after a `MATCH`, including an unmanaged `MATCH` line; `PASS`-target rules never shadow later rules) |
+| Hit statistics | Shows current-connection hit counts per rule, aggregated from live Mihomo connections by matched rule |
 | Batch edit | Select multiple rules to set their target, enable/disable, or delete them in one autosaved change |
-| Backup history & restore | Browse apply backups, view a redacted diff against the live configuration, and restore one through the same validation/reload/rollback path as apply |
+| Backup history & restore | Browse apply backups, view a redacted diff against the live configuration, and restore one (validated before restore, then reloaded with rollback on failure) |
 | Draft export/import | Download the draft as redacted JSON and import it back (replaces the draft only, never the live configuration; provider secrets round-trip as placeholders) |
 
 ## Screenshots

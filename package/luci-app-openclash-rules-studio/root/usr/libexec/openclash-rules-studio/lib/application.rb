@@ -45,6 +45,26 @@ module OpenclashRulesStudio
     MAX_DRAFT_STRING_BYTES = 16 * 1024 * 1024
     MAX_DRAFT_DEPTH = 90
 
+    # Response/work caps for the decorative per-tab endpoints.
+    # ProviderHealth reads up to 16 MiB per provider file and
+    # RuleStats aggregates every controller connection, so the
+    # number of providers scanned / stat rows returned is bounded
+    # here (the aggregation itself lives in rule_stats.rb /
+    # provider_health.rb). Rows are sorted by hit count, so the
+    # cap keeps the rules the badges actually need.
+    MAX_PROVIDER_HEALTH_PROVIDERS = 256
+    MAX_RULE_STATS_ROWS = 1_000
+
+    # Validator error codes that block a backup restore: static
+    # checks only (SSRF-private provider/health-check URLs,
+    # provider path escape, duplicate/unsafe provider names).
+    # Group existence and ordinary draft findings do not block
+    # restoring a pair that was live before.
+    BACKUP_STATIC_CODES = %w[
+      private_url invalid_url invalid_provider_path
+      invalid_provider_name duplicate_provider
+    ].freeze
+
     def initialize
       @editor = FileEditor.new(RULES_PATH, FILTERS_PATH)
       @draft_store = DraftStore.new(STATE_DIR)
@@ -67,7 +87,7 @@ module OpenclashRulesStudio
         # For the Rules shadow badges. Enriched with rule ids so the
         # frontend can keep a badge on its rule across reorders; the
         # analysis itself is refreshed on every state load.
-        "shadow_warnings" => shadow_warnings_for(data["rules"])
+        "shadow_warnings" => shadow_warnings_for(data["rules"], data)
       }
     end
 
@@ -150,7 +170,12 @@ module OpenclashRulesStudio
       manager.with_draft_edit_lock { save_draft_locked(payload) }
     end
 
-    def save_draft_locked(payload)
+    # strict_secrets / replace_stale are the import path's
+    # stricter contract (see draft_import): placeholder restore
+    # bound to identity + unchanged redacted URL, and a stale
+    # existing draft replaced in place -- kept as a secret
+    # source and bound by its revision -- instead of discarded.
+    def save_draft_locked(payload, strict_secrets: false, replace_stale: false)
       snapshot = @editor.load
       # The client must state which file digest it edited; if the files
       # changed underneath it, refuse instead of silently rebasing the
@@ -160,16 +185,19 @@ module OpenclashRulesStudio
         raise Conflict.new("stale_draft", "source files changed after the draft was loaded")
       end
       existing = @draft_store.read
-      if existing && existing["base_digest"].to_s != snapshot.digest
+      if existing && existing["base_digest"].to_s != snapshot.digest &&
+         !replace_stale
         raise Conflict.new("stale_draft", "source files changed after the draft was created")
       end
 
       incoming = payload.fetch("draft")
       heal_empty_mappings(incoming)
       # Secrets may live in the live file or in the existing draft (a newly
-      # added provider); the draft copy is newer and wins.
+      # added provider, or a stale draft being replaced by an
+      # import); the draft copy is newer and wins.
       sources = snapshot.providers + Array(existing && existing["providers"])
-      restored = restore_provider_secrets(incoming, sources)
+      restored = restore_provider_secrets(incoming, sources,
+                                          strict: strict_secrets)
       # Unmanaged layout is server-owned: never trust the client's copy.
       restored["unmanaged"] = JSON.parse(JSON.generate(snapshot.unmanaged))
       saved = @draft_store.save(
@@ -234,6 +262,21 @@ module OpenclashRulesStudio
             "invalid_draft_shape", "provider payload must be an array"
           )
         end
+      end
+      # Duplicate rule ids make UI edit/delete/shadow addressing
+      # hit several rules at once; reject on save (import rejects
+      # in DraftTransfer.normalize). Missing/empty ids are not
+      # duplicates of each other.
+      seen_rule_ids = {}
+      Array(draft["rules"]).each do |rule|
+        rule_id = rule["id"].to_s
+        next if rule_id.empty?
+
+        if seen_rule_ids[rule_id]
+          raise Conflict.new("duplicate_rule_id", "rule id is duplicated")
+        end
+
+        seen_rule_ids[rule_id] = true
       end
       scan_draft_value(draft)
     end
@@ -326,7 +369,7 @@ module OpenclashRulesStudio
       )
       # Shadowed rules are warnings, never blocking: the apply modal
       # lists them with the other findings and Confirm stays enabled.
-      findings += shadow_findings(draft["rules"])
+      findings += shadow_findings(draft["rules"], draft)
       {
         "findings" => findings,
         "valid" => findings.none? { |finding| finding["level"] == "error" }
@@ -568,10 +611,17 @@ module OpenclashRulesStudio
       result = RuleStats.fetch(@mihomo)
       return { "available" => false } unless result[:available]
 
+      rows = Array(result[:by_rule])
       {
         "available" => true,
         "total" => result[:total],
-        "by_rule" => Array(result[:by_rule]).map do |row|
+        # Cap the response: a controller with very many distinct
+        # matched rules must not make this endpoint return an
+        # unbounded payload. Rows arrive sorted by count desc.
+        # truncated also covers RuleStats' own input cap.
+        "truncated" => !!(rows.length > MAX_RULE_STATS_ROWS ||
+                          result[:truncated]),
+        "by_rule" => rows.first(MAX_RULE_STATS_ROWS).map do |row|
           {
             "rule" => row[:rule],
             "type" => row[:type],
@@ -584,8 +634,9 @@ module OpenclashRulesStudio
     end
 
     # Local freshness of the providers the user is looking at (draft
-    # when one exists, else live), resolved against the runtime
-    # config's directory. No network access.
+    # when one exists, else live), resolved against the Mihomo home
+    # directory (/etc/openclash, as in RuleTester/ProviderTester),
+    # not the runtime config file's directory. No network access.
     def provider_health(_payload = {})
       draft = @draft_store.read
       providers =
@@ -595,16 +646,28 @@ module OpenclashRulesStudio
         else
           Array(@editor.load.providers)
         end
-      config_dir = File.dirname(runtime_config_path)
-      rows = ProviderHealth.report(providers, config_dir)
+      config_dir = RuleTester::DEFAULT_FILE_ROOT
+      # Bound the total work: each provider file read is capped
+      # inside ProviderHealth, but the provider count was not,
+      # so a draft with thousands of providers multiplied that
+      # per-file cap into an unbounded scan.
+      rows = ProviderHealth.report(
+        providers.first(MAX_PROVIDER_HEALTH_PROVIDERS), config_dir
+      )
       {
+        "total" => providers.length,
+        # Provider-count cap here, plus ProviderHealth's internal
+        # total byte budget / line caps (per-row truncated).
+        "truncated" => providers.length > MAX_PROVIDER_HEALTH_PROVIDERS ||
+                       rows.any? { |row| row[:truncated] },
         "providers" => rows.map do |row|
           {
             "name" => row[:name],
             "updated_at" => row[:updated_at],
             "entries" => row[:entries],
             "stale" => row[:stale],
-            "interval" => row[:interval]
+            "interval" => row[:interval],
+            "truncated" => !!row[:truncated]
           }
         end
       }
@@ -638,11 +701,48 @@ module OpenclashRulesStudio
     # like an applied draft -- it describes the pre-restore live
     # config and would be stale afterwards.
     def backup_restore(payload)
-      _id, texts = read_backup!(payload)
+      id, texts = read_backup!(payload)
+      # A recorded before_digest must match the pair on disk: a
+      # tampered or torn backup is refused, never written live.
+      # Metadata without a digest (older backups) restores as
+      # before; the apply path's own checks still run.
+      metadata = BackupHistory.metadata(backup_dir, id)
+      recorded_digest = metadata && metadata["before_digest"]
+      if recorded_digest && !recorded_digest.to_s.empty?
+        actual_digest = Digest::SHA256.hexdigest(
+          "#{texts["rules_text"]}\0#{texts["filters_text"]}"
+        )
+        unless recorded_digest.to_s == actual_digest
+          raise Conflict.new(
+            "backup_digest_mismatch",
+            "backup contents do not match the recorded digest"
+          )
+        end
+      end
       backup_snapshot = begin
         FileEditor.parse_pair(texts["rules_text"], texts["filters_text"])
       rescue FileEditor::InvalidSection
         raise Conflict.new("backup_invalid", "backup contents are not a valid rules pair")
+      end
+      # Static validation before the candidate is built: a
+      # backup carrying a private-address provider URL (SSRF
+      # when Mihomo fetches it), an escaping provider path or
+      # duplicate providers must not go live just because it
+      # was once on disk. Group existence is not checked here
+      # (groups_known: false); the apply path verifies groups.
+      static_findings = @validator.validate(
+        backup_snapshot.to_draft, [], groups_known: false
+      ).select do |finding|
+        finding["level"] == "error" &&
+          BACKUP_STATIC_CODES.include?(finding["code"])
+      end
+      unless static_findings.empty?
+        first = static_findings.first
+        raise Conflict.new(
+          "backup_invalid",
+          "backup contents fail static validation: " \
+          "#{first["path"]} #{first["message"]} (#{first["code"]})"
+        )
       end
       snapshot = @editor.load
       existing = @draft_store.read
@@ -686,10 +786,25 @@ module OpenclashRulesStudio
     # Import replaces the draft only -- never the live config. The
     # normalized draft goes through the existing save path, so
     # provider secret placeholders are restored from live/existing
-    # sources and unmanaged layout stays server-owned. A stale
-    # existing draft (base no longer matches live) is discarded
-    # first: the import is an explicit replace, and a stale draft
-    # could never be saved or applied anyway.
+    # sources and unmanaged layout stays server-owned -- under
+    # the stricter import binding (identity + unchanged redacted
+    # URL), because an import file is untrusted input in a way
+    # the owner's own autosave is not.
+    #
+    # A stale existing draft (base no longer matches live) is
+    # replaced in place, not discarded first: discarding threw
+    # away the only copy of secrets for providers added in that
+    # draft, so their placeholders were stripped on import. It
+    # stays merged into the secret sources and the save is bound
+    # to its revision, so the replace is still a CAS.
+    #
+    # Revision binding: a client that states the draft revision
+    # it confirmed the import against ("revision" or
+    # "base_revision", nil meaning "no draft") is refused with
+    # draft_revision when a concurrent autosave has moved the
+    # draft since, instead of silently overwriting it. Clients
+    # that state none keep the explicit-replace behaviour; the
+    # DraftStore CAS still guards the read-to-save window.
     def draft_import(payload)
       unless payload.is_a?(Hash)
         raise Conflict.new("invalid_draft_import", "import payload must be an object")
@@ -707,14 +822,30 @@ module OpenclashRulesStudio
       manager.with_draft_edit_lock do
         snapshot = @editor.load
         existing = @draft_store.read
-        if existing && existing["base_digest"].to_s != snapshot.digest
-          @draft_store.discard(existing["revision"])
-          existing = nil
+        # Only the wrapped form can state a binding: in a bare
+        # draft, "revision" is a draft field, not a statement
+        # about the current draft.
+        if payload.key?("draft") &&
+           (payload.key?("revision") || payload.key?("base_revision"))
+          expected = payload.key?("revision") ? payload["revision"]
+                                               : payload["base_revision"]
+          current = existing ? existing["revision"] : nil
+          if expected.to_s != current.to_s
+            raise Conflict.new(
+              "draft_revision",
+              "draft changed since the import was confirmed; " \
+              "reload and retry the import"
+            )
+          end
         end
         saved = save_draft_locked(
-          "base_digest" => snapshot.digest,
-          "revision" => existing ? existing["revision"] : nil,
-          "draft" => normalized
+          {
+            "base_digest" => snapshot.digest,
+            "revision" => existing ? existing["revision"] : nil,
+            "draft" => normalized
+          },
+          strict_secrets: true,
+          replace_stale: true
         )
         {
           "imported" => true,
@@ -752,16 +883,23 @@ module OpenclashRulesStudio
       [id, texts]
     end
 
-    def shadow_warnings_for(rules)
+    # Unmanaged rule lines (e.g. a MATCH the editor does not model)
+    # participate as covering rules; the draft hash carries them
+    # under unmanaged.rules.
+    def shadow_warnings_for(rules, draft = nil)
       rules = Array(rules)
-      ShadowRules.analyze(rules).map do |warning|
+      unmanaged = draft.is_a?(Hash) && draft["unmanaged"].is_a?(Hash) ?
+        draft["unmanaged"]["rules"] : nil
+      ShadowRules.analyze(rules, unmanaged).map do |warning|
         {
           "index" => warning[:index],
           "shadowed_by" => warning[:shadowed_by],
+          "shadowed_by_unmanaged" => warning[:shadowed_by_unmanaged],
           "code" => warning[:code],
           "message" => warning[:message],
           "id" => rule_id_at(rules, warning[:index]),
-          "shadowed_by_id" => rule_id_at(rules, warning[:shadowed_by])
+          "shadowed_by_id" => warning[:shadowed_by] ?
+            rule_id_at(rules, warning[:shadowed_by]) : nil
         }
       end
     end
@@ -771,8 +909,8 @@ module OpenclashRulesStudio
       rule.is_a?(Hash) ? rule["id"] : nil
     end
 
-    def shadow_findings(rules)
-      shadow_warnings_for(rules).map do |warning|
+    def shadow_findings(rules, draft = nil)
+      shadow_warnings_for(rules, draft).map do |warning|
         {
           "level" => "warning",
           "severity" => "warning",
@@ -977,7 +1115,22 @@ module OpenclashRulesStudio
       )
     end
 
-    def restore_provider_secrets(draft, source_providers)
+    # Placeholder restore is bound to the credential's origin:
+    # extra/_raw secrets come back only when the incoming URL is
+    # the source's unchanged redacted URL, the source URL
+    # verbatim, or (save path only) another URL on the same
+    # origin. Without the binding, a crafted provider pairing
+    # provider A's id/name and "[REDACTED]" header with provider
+    # B's (or an attacker's) URL restored A's credentials onto
+    # B's origin, and Mihomo would send them there.
+    #
+    # strict (import) is stricter than save: identity must match
+    # the source on both id and name (an id/name pair pointing
+    # at two different providers restores nothing), and only the
+    # unchanged redacted URL (or the verbatim source URL) binds
+    # -- a same-origin path change is enough to strip imported
+    # placeholders, though the owner's own save may do it.
+    def restore_provider_secrets(draft, source_providers, strict: false)
       copy = JSON.parse(JSON.generate(sanitize_json_value(draft)))
       # Id and name are separate namespaces: one provider's name must
       # never shadow another's id (or vice versa), and nil/empty keys
@@ -993,9 +1146,18 @@ module OpenclashRulesStudio
       copy.fetch("providers", []).each do |provider|
         id = provider["id"].to_s
         name = provider["name"].to_s
-        source = (source_by_id[id] unless id.empty?) ||
-                 (source_by_name[name] unless name.empty?)
+        id_source = source_by_id[id] unless id.empty?
+        name_source = source_by_name[name] unless name.empty?
+        source = id_source || name_source
         unless source
+          strip_provider_placeholders(provider)
+          next
+        end
+        if strict &&
+           ((id_source && name_source &&
+             [id_source["id"].to_s, id_source["name"].to_s] !=
+               [name_source["id"].to_s, name_source["name"].to_s]) ||
+            identity_mismatch?(provider, source))
           strip_provider_placeholders(provider)
           next
         end
@@ -1018,9 +1180,10 @@ module OpenclashRulesStudio
         # (cleared it or stripped the token); empty URL is a clear too.
         # Only an untouched redacted URL gets its secret restored.
         explicitly_edited = provider.key?("url_redacted") && provider["url_redacted"] == false
+        incoming_url = provider["url"].to_s
         unchanged_redacted_url = provider["url_redacted"] &&
-                                 !provider["url"].to_s.empty? &&
-                                 provider["url"] == Redactor.url(source["url"])
+                                 !incoming_url.empty? &&
+                                 incoming_url == Redactor.url(source["url"])
         if source.key?("url") && unchanged_redacted_url && !explicitly_edited
           provider["url"] = source["url"]
         elsif placeholder_url?(provider)
@@ -1031,11 +1194,63 @@ module OpenclashRulesStudio
           provider.delete("url")
         end
         provider.delete("url_redacted")
-        restore_extra_field(provider, source, "extra")
-        restore_extra_field(provider, source, "_raw")
+        if secret_restore_bound?(incoming_url, source,
+                                 strict: strict,
+                                 unchanged_redacted_url:
+                                   unchanged_redacted_url &&
+                                   !explicitly_edited)
+          restore_extra_field(provider, source, "extra")
+          restore_extra_field(provider, source, "_raw")
+        else
+          # URL context changed away from the credential's
+          # origin: placeholders are stripped, real values the
+          # user typed are kept.
+          strip_extra_placeholders(provider)
+        end
         strip_unknown_placeholders(provider)
       end
       copy
+    end
+
+    # Strict-import identity: a present id/name that disagrees
+    # with the matched source is a mismatch, even when the other
+    # field matched. (Save tolerates a rename under a stable id;
+    # import does not restore credentials across one.)
+    def identity_mismatch?(provider, source)
+      id = provider["id"].to_s
+      name = provider["name"].to_s
+      source_id = source["id"].to_s
+      source_name = source["name"].to_s
+      (!id.empty? && !source_id.empty? && id != source_id) ||
+        (!name.empty? && !source_name.empty? && name != source_name)
+    end
+
+    def secret_restore_bound?(incoming_url, source, strict:,
+                              unchanged_redacted_url:)
+      source_url = source["url"].to_s
+      # No source URL (file/inline provider): there is no origin
+      # to pair credentials with, but a typed URL is a context
+      # change the placeholders were not issued for.
+      return incoming_url.empty? if source_url.empty?
+      return true if unchanged_redacted_url
+      return true if incoming_url == source_url
+      # Import binds to the unchanged redacted URL only; the
+      # owner's save may move the path on the same origin and
+      # keep the header.
+      return false if strict
+      return false if incoming_url.empty?
+
+      origin = url_origin(incoming_url)
+      !origin.nil? && origin == url_origin(source_url)
+    end
+
+    # scheme://host[:port] of the redacted form (userinfo, query
+    # and fragment already stripped, default port dropped), or
+    # nil when the URL does not parse into an origin at all.
+    def url_origin(url)
+      redacted = Redactor.url(url.to_s)
+      match = redacted.match(%r{\A([A-Za-z][A-Za-z0-9+.\-]*://[^/]+)})
+      match && match[1].downcase
     end
 
     def placeholder_url?(provider, source = nil)

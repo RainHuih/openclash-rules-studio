@@ -293,6 +293,107 @@ class DiffBuilderTest < Minitest::Test
     assert_equal true, diff["identical"]
   end
 
+  # B2: nested list items outside the rules: section (provider
+  # header values, inline payloads) are not rules. Harvesting them
+  # as rule changes leaked bare header secrets, which have no
+  # credential key context left for the text redactor to mask.
+  def test_provider_header_list_items_are_not_rules_and_do_not_leak
+    before = <<~YAML
+      rule-providers:
+        Synthetic:
+          type: http
+          behavior: classical
+          url: https://example.com/synthetic.yaml
+          header:
+            Authorization:
+              - Bearer synthetic-old-secret
+            X-Custom:
+              - synthetic-bare-old
+          payload:
+            - DOMAIN,payload.example,DIRECT
+      rules:
+          - MATCH,DIRECT
+    YAML
+    after = before.sub("synthetic-old-secret", "synthetic-new-secret")
+                  .sub("synthetic-bare-old", "synthetic-bare-new")
+
+    diff = @builder.build(
+      { "rules_text" => before, "filters_text" => "" },
+      { "rules_text" => after, "filters_text" => "" }
+    )
+
+    assert_equal [], diff["rules"]
+    rendered = JSON.generate(diff)
+    refute_includes rendered, "synthetic-old-secret"
+    refute_includes rendered, "synthetic-new-secret"
+    refute_includes rendered, "synthetic-bare-old"
+    refute_includes rendered, "synthetic-bare-new"
+  end
+
+  # B2: flow/inline header values are masked wholesale in the
+  # unified diff, whatever the header names inside are.
+  def test_unified_diff_redacts_flow_header_values
+    before = "rule-providers:\n  Synthetic:\n    type: http\n" \
+             "    header: {X-Custom: synthetic-flow-old}\n" \
+             "rules:\n    - MATCH,DIRECT\n"
+    after = before.sub("synthetic-flow-old", "synthetic-flow-new")
+
+    diff = @builder.build(
+      { "rules_text" => before, "filters_text" => "" },
+      { "rules_text" => after, "filters_text" => "" }
+    )
+
+    refute_includes diff["unified"], "synthetic-flow-old"
+    refute_includes diff["unified"], "synthetic-flow-new"
+    assert_includes diff["unified"], "header: [REDACTED]"
+  end
+
+  # B2: the rules: section still parses after other sections, and
+  # ends at the next top-level key.
+  def test_rules_section_boundaries
+    before = <<~YAML
+      rule-providers:
+        Synthetic:
+          type: file
+          behavior: classical
+          path: ./rule_provider/Synthetic.yaml
+      rules:
+          - DOMAIN,a.example,DIRECT
+      after-rules:
+        nested:
+          - DOMAIN,not-a-rule.example,DIRECT
+    YAML
+    after = before.sub("a.example", "b.example")
+
+    diff = @builder.build(
+      { "rules_text" => before, "filters_text" => "" },
+      { "rules_text" => after, "filters_text" => "" }
+    )
+
+    values = diff["rules"].map { |c| c["before"] || c["after"] }
+    assert values.any? { |v| v.include?("a.example") }
+    assert values.any? { |v| v.include?("b.example") }
+    refute values.any? { |v| v.include?("not-a-rule") }
+  end
+
+  # B4: filter comparison is set-based; a large mostly-identical
+  # list reports only the delta (and stays fast enough to run in
+  # the suite -- the old Array#include? scan was quadratic).
+  def test_filter_diff_large_lists
+    before_filters = (1..5_000).map { |i| "host#{i}.example" }.join("\n") + "\n"
+    after_filters = (2..5_001).map { |i| "host#{i}.example" }.join("\n") + "\n"
+
+    diff = @builder.build(
+      { "rules_text" => "", "filters_text" => before_filters },
+      { "rules_text" => "", "filters_text" => after_filters }
+    )
+
+    assert_equal(
+      [["removed", "host1.example"], ["added", "host5001.example"]],
+      diff["filters"].map { |c| [c["kind"], c["before"] || c["after"]] }
+    )
+  end
+
   private
 
   def rules_text(*rules)

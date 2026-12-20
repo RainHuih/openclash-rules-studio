@@ -225,7 +225,16 @@ export function providerHealthLine(health, nowMs = Date.now()) {
     parts.push("Not downloaded yet");
   }
   if (health.entries !== null && health.entries !== undefined) {
-    parts.push(health.entries === 1 ? "1 entry" : `${health.entries} entries`);
+    // A truncated scan counted only part of the file: the count is
+    // a lower bound, shown with "+" instead of as an exact total.
+    const suffix = health.truncated ? "+" : "";
+    parts.push(
+      health.entries === 1 && !health.truncated
+        ? "1 entry"
+        : `${health.entries}${suffix} entries`
+    );
+  } else if (health.truncated) {
+    parts.push("Entry count unavailable (scan limit)");
   }
   if (health.stale) parts.push("Stale");
   if (!parts.length) return null;

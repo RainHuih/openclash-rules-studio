@@ -824,6 +824,111 @@ class ApplicationTest < Minitest::Test
   end
 
 
+  # B1: placeholder credentials restore only bound to their
+  # origin. Pairing provider A's id/name + "[REDACTED]" header
+  # with another origin's URL must not restore A's secret onto
+  # that origin; import (strict) additionally requires identity
+  # match and the unchanged redacted URL.
+  def test_placeholder_restore_bound_to_origin
+    application = OpenclashRulesStudio::Application.allocate
+    source = {
+      "id" => "a", "name" => "A", "type" => "http",
+      "url" => "https://a.example/x.yaml?token=synthetic-a",
+      "extra" => {"header" => {
+        "Authorization" => ["Bearer synthetic-a"],
+        "User-Agent" => "clash"
+      }}
+    }
+    incoming = lambda do |url, id: "a", name: "A", redacted: nil|
+      provider = {
+        "id" => id, "name" => name, "type" => "http", "url" => url,
+        "extra" => {"header" => {
+          "Authorization" => ["[REDACTED]"], "User-Agent" => "clash"
+        }}
+      }
+      provider["url_redacted"] = redacted unless redacted.nil?
+      {"providers" => [provider]}
+    end
+    restore = lambda do |draft, strict: false|
+      application.send(:restore_provider_secrets, draft, [source],
+                       strict: strict)["providers"].first
+    end
+
+    # A credentials + B/attacker URL: stripped, URL kept as typed.
+    provider = restore.call(incoming.call("https://evil.example/x.yaml"))
+    assert_equal "https://evil.example/x.yaml", provider["url"]
+    refute_includes JSON.generate(provider), "synthetic-a"
+    assert_equal({"header" => {"User-Agent" => "clash"}}, provider["extra"])
+
+    # Same origin, new path: the owner's save keeps the header,
+    # strict import strips it.
+    provider = restore.call(incoming.call("https://a.example/other.yaml"))
+    assert_equal ["Bearer synthetic-a"],
+                 provider["extra"]["header"]["Authorization"]
+    provider = restore.call(incoming.call("https://a.example/other.yaml"),
+                            strict: true)
+    refute_includes JSON.generate(provider), "synthetic-a"
+
+    # Unchanged redacted URL + matching identity: strict
+    # round-trip restores URL secret and header.
+    provider = restore.call(
+      incoming.call("https://a.example/x.yaml", redacted: true),
+      strict: true
+    )
+    assert_equal "https://a.example/x.yaml?token=synthetic-a",
+                 provider["url"]
+    assert_equal ["Bearer synthetic-a"],
+                 provider["extra"]["header"]["Authorization"]
+
+    # Id/name mismatch (A id, B name): save tolerates the
+    # rename, strict import restores nothing.
+    provider = restore.call(
+      incoming.call("https://a.example/x.yaml", name: "B", redacted: true)
+    )
+    assert_includes provider["url"], "synthetic-a"
+    provider = restore.call(
+      incoming.call("https://a.example/x.yaml", name: "B", redacted: true),
+      strict: true
+    )
+    refute_includes JSON.generate(provider), "synthetic-a"
+    refute provider.key?("url")
+
+    # Name match with a foreign id, and B's redacted URL under
+    # A's identity: strict import restores nothing either way.
+    provider = restore.call(
+      incoming.call("https://a.example/x.yaml", id: "foreign",
+                    redacted: true),
+      strict: true
+    )
+    refute_includes JSON.generate(provider), "synthetic-a"
+    provider = restore.call(
+      incoming.call("https://b.example/y.yaml", redacted: true),
+      strict: true
+    )
+    assert_equal "https://b.example/y.yaml", provider["url"]
+    refute_includes JSON.generate(provider), "synthetic-a"
+  end
+
+  def test_save_draft_rejects_duplicate_rule_ids
+    application, _store, _tmpdir = build_application
+    draft = {
+      "rules" => [
+        {"id" => "dup", "type" => "DOMAIN", "payload" => "a.example",
+         "target" => "DIRECT"},
+        {"id" => "dup", "type" => "DOMAIN", "payload" => "b.example",
+         "target" => "DIRECT"}
+      ],
+      "providers" => [], "fake_ip_filters" => []
+    }
+
+    error = assert_raises(OpenclashRulesStudio::Conflict) do
+      application.save_draft(
+        {"revision" => nil, "base_digest" => "digest-1", "draft" => draft}
+      )
+    end
+    assert_equal "duplicate_rule_id", error.code
+  end
+
   private
 
   def nest_arrays(depth)

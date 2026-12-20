@@ -67,8 +67,8 @@ export function renderAboutWorkspace(about, handlers) {
       </div>
       <button class="cbi-button cbi-button-apply" type="button" data-check-update>Check for updates</button>
     </div>
-    <p class="rs-form-status" data-update-status></p>
-    <p class="rs-form-status" data-self-update-status></p>
+    <p class="rs-form-status" data-update-status role="status" aria-live="polite"></p>
+    <p class="rs-form-status" data-self-update-status role="status" aria-live="polite"></p>
     <div class="rs-about-list"></div>
   `;
 
@@ -137,9 +137,11 @@ export function renderAboutWorkspace(about, handlers) {
   if (view.confirming) {
     const dialog = document.createElement("dialog");
     dialog.className = "rs-dialog";
+    dialog.setAttribute("aria-modal", "true");
+    dialog.setAttribute("aria-labelledby", "rs-update-dialog-title");
     dialog.innerHTML = `
       <div class="rs-dialog-form">
-        <header class="rs-dialog-header"><h3>Update Rules Studio?</h3></header>
+        <header class="rs-dialog-header"><h3 id="rs-update-dialog-title">Update Rules Studio?</h3></header>
         <div class="rs-dialog-body">
           <p data-confirm-text></p>
         </div>
@@ -158,6 +160,7 @@ export function renderAboutWorkspace(about, handlers) {
       .addEventListener("click", handlers.confirmUpdate);
     root.appendChild(dialog);
     if (typeof dialog.showModal === "function") dialog.showModal();
+    dialog.querySelector("[data-confirm-cancel]")?.focus();
   }
   return root;
 }

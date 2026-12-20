@@ -50,18 +50,36 @@ class ApplicationFeaturesTest < Minitest::Test
       File.join(backup_dir, "metadata.json"),
       JSON.generate("created_at" => "2026-12-20T01:02:03Z")
     )
+    # Mihomo home is @tmpdir; the runtime config lives in the
+    # config/ subdirectory. Provider files resolve under the home
+    # (./rule_provider/...), so the real file sits at
+    # @tmpdir/rule_provider and a decoy with a different entry
+    # count sits under config/rule_provider.
     @config_dir = File.join(@tmpdir, "config")
+    FileUtils.mkdir_p(File.join(@tmpdir, "rule_provider"))
+    File.write(
+      File.join(@tmpdir, "rule_provider", "SyntheticList.yaml"),
+      "payload:\n  - DOMAIN-SUFFIX,example.com\n  - DOMAIN,www.example.com\n"
+    )
     FileUtils.mkdir_p(File.join(@config_dir, "rule_provider"))
     File.write(
       File.join(@config_dir, "rule_provider", "SyntheticList.yaml"),
-      "payload:\n  - DOMAIN-SUFFIX,example.com\n  - DOMAIN,www.example.com\n"
+      "payload:\n  - DOMAIN-SUFFIX,decoy.example.com\n"
     )
+    # Point the Mihomo home at the fixture home for the test.
+    @original_home = OpenclashRulesStudio::RuleTester::DEFAULT_FILE_ROOT
+    OpenclashRulesStudio::RuleTester.send(:remove_const, :DEFAULT_FILE_ROOT)
+    OpenclashRulesStudio::RuleTester.const_set(:DEFAULT_FILE_ROOT, @tmpdir)
     @store = OpenclashRulesStudio::DraftStore.new(File.join(@tmpdir, "state"))
     @applied = []
     @application = build_application
   end
 
   def teardown
+    OpenclashRulesStudio::RuleTester.send(:remove_const, :DEFAULT_FILE_ROOT)
+    OpenclashRulesStudio::RuleTester.const_set(
+      :DEFAULT_FILE_ROOT, @original_home
+    )
     FileUtils.remove_entry(@tmpdir)
   end
 
@@ -120,6 +138,33 @@ class ApplicationFeaturesTest < Minitest::Test
     assert_equal "warning", shadow.first["severity"]
     assert_equal "rules[1]", shadow.first["path"]
     assert_equal true, result["valid"]
+  end
+
+  # An unmanaged MATCH line in the middle of the rules section
+  # shadows every managed rule after it.
+  def test_state_shadow_warnings_include_unmanaged_match
+    File.write(@rules_path, <<~YAML)
+      rule-providers:
+        SyntheticList:
+          type: http
+          behavior: classical
+          url: "https://example.com/list.yaml"
+          path: ./rule_provider/SyntheticList.yaml
+          interval: 86400
+      rules:
+        - DOMAIN,before.example.com,DIRECT
+        - MATCH,Proxy
+        - DOMAIN,after.example.com,Proxy
+    YAML
+
+    warnings = @application.state["shadow_warnings"]
+
+    assert_equal 1, warnings.length
+    assert_equal 1, warnings.first["index"]
+    assert_nil warnings.first["shadowed_by"]
+    assert_equal true, warnings.first["shadowed_by_unmanaged"]
+    assert_nil warnings.first["shadowed_by_id"]
+    assert_includes warnings.first["message"], "unmanaged"
   end
 
   def test_provider_health_reports_local_file_freshness
@@ -195,6 +240,8 @@ class ApplicationFeaturesTest < Minitest::Test
     result = @application.draft_export({})
 
     assert_equal "openclash-rules-studio/draft", result["format"]
+    assert_equal false, result["exceeds_import_limit"]
+    assert_operator result["size_bytes"], :>, 0
     refute_includes JSON.generate(result), "synthetic-secret"
     assert_equal 3, result["draft"]["rules"].length
     assert_equal 1, result["draft"]["providers"].length
@@ -244,7 +291,235 @@ class ApplicationFeaturesTest < Minitest::Test
     assert_equal result["revision"], @store.read["revision"]
   end
 
+  # B3: restore refuses a backup whose recorded digest does
+  # not match the pair on disk.
+  def test_backup_restore_refuses_digest_mismatch
+    write_backup(BACKUP_RULES, BACKUP_FILTERS,
+                 "before_digest" => "0" * 64)
+
+    error = assert_raises(OpenclashRulesStudio::Conflict) do
+      @application.backup_restore({ "id" => BACKUP_ID })
+    end
+
+    assert_equal "backup_digest_mismatch", error.code
+    assert_empty @applied
+  end
+
+  # B3: restore runs Validator static checks -- private
+  # provider URL (SSRF), escaping provider path and duplicate
+  # providers never reach the apply candidate.
+  def test_backup_restore_refuses_static_validation_failures
+    cases = {
+      "private_url" => BACKUP_RULES.sub(
+        "https://example.com/list.yaml?token=synthetic-secret",
+        "http://127.0.0.1:9090/list.yaml"
+      ),
+      "invalid_provider_path" => BACKUP_RULES.sub(
+        "./rule_provider/SyntheticList.yaml",
+        "./rule_provider/../../escape.yaml"
+      ),
+      "duplicate" => BACKUP_RULES.sub(
+        "rules:",
+        "  SyntheticList:\n    type: file\n    behavior: domain\n" \
+        "    path: ./rule_provider/SyntheticList.yaml\nrules:"
+      )
+    }
+    cases.each do |label, rules|
+      write_backup(rules, BACKUP_FILTERS,
+                   "before_digest" => Digest::SHA256.hexdigest(
+                     "#{rules}\0#{BACKUP_FILTERS}"
+                   ))
+      error = assert_raises(OpenclashRulesStudio::Conflict, label) do
+        @application.backup_restore({ "id" => BACKUP_ID })
+      end
+      assert_equal "backup_invalid", error.code, label
+    end
+    assert_empty @applied
+  end
+
+  # Import must not discard a stale draft's secret sources:
+  # a provider added only in the stale draft round-trips its
+  # placeholder credentials through the import.
+  def test_draft_import_preserves_stale_draft_secret_sources
+    stale_provider = {
+      "id" => "provider-new", "name" => "NewList", "type" => "http",
+      "behavior" => "classical",
+      "url" => "https://new.example/list.yaml?token=synthetic-new",
+      "extra" => {"header" => {"Authorization" => ["Bearer synthetic-new"]}}
+    }
+    @store.save(
+      {"rules" => [], "providers" => [stale_provider],
+       "fake_ip_filters" => []},
+      "stale-base-digest"
+    )
+    imported = {
+      "format" => "openclash-rules-studio/draft", "version" => 1,
+      "draft" => {
+        "rules" => [],
+        "providers" => [{
+          "id" => "provider-new", "name" => "NewList", "type" => "http",
+          "behavior" => "classical",
+          "url" => "https://new.example/list.yaml",
+          "url_redacted" => true,
+          "extra" => {"header" => {"Authorization" => ["[REDACTED]"]}}
+        }],
+        "fake_ip_filters" => []
+      }
+    }
+
+    @application.draft_import({ "draft" => imported })
+
+    stored = @store.read
+    assert_equal "https://new.example/list.yaml?token=synthetic-new",
+                 stored["providers"].first["url"]
+    assert_equal ["Bearer synthetic-new"],
+                 stored["providers"].first["extra"]["header"]["Authorization"]
+    snapshot = OpenclashRulesStudio::FileEditor.new(@rules_path, @filters_path).load
+    assert_equal snapshot.digest, stored["base_digest"]
+  end
+
+  # Import bound to the confirmed draft revision refuses to
+  # overwrite a concurrent autosave.
+  def test_draft_import_revision_binding
+    snapshot = OpenclashRulesStudio::FileEditor.new(@rules_path, @filters_path).load
+    saved = @store.save(snapshot.to_draft, snapshot.digest)
+    exported = @application.draft_export({})
+
+    [{ "revision" => "stale-revision" }, { "revision" => nil },
+     { "base_revision" => "stale-revision" }].each do |binding|
+      error = assert_raises(OpenclashRulesStudio::Conflict) do
+        @application.draft_import({ "draft" => exported }.merge(binding))
+      end
+      assert_equal "draft_revision", error.code
+      assert_equal saved["revision"], @store.read["revision"]
+    end
+
+    result = @application.draft_import(
+      { "draft" => exported, "revision" => saved["revision"] }
+    )
+    assert_equal true, result["imported"]
+    refute_equal saved["revision"], result["revision"]
+  end
+
+  # B1 integration: an import pairing the live provider's
+  # identity with a foreign URL does not restore its secret.
+  def test_draft_import_placeholder_injection_stripped
+    exported = @application.draft_export({})
+    provider = exported["draft"]["providers"].first
+    provider["url"] = "https://evil.example/list.yaml"
+    provider["url_redacted"] = true
+    provider["extra"] = {"header" => {"Authorization" => ["[REDACTED]"]}}
+
+    @application.draft_import({ "draft" => exported })
+
+    stored = @store.read
+    assert_equal "https://evil.example/list.yaml",
+                 stored["providers"].first["url"]
+    refute_includes JSON.generate(stored), "synthetic-secret"
+  end
+
+  def test_draft_import_rejects_duplicate_rule_ids
+    imported = {
+      "rules" => [
+        {"id" => "dup", "type" => "DOMAIN", "payload" => "a.example",
+         "target" => "DIRECT"},
+        {"id" => "dup", "type" => "DOMAIN", "payload" => "b.example",
+         "target" => "DIRECT"}
+      ],
+      "providers" => [], "fake_ip_filters" => []
+    }
+
+    error = assert_raises(OpenclashRulesStudio::Conflict) do
+      @application.draft_import({ "draft" => imported })
+    end
+    assert_equal "invalid_draft_import", error.code
+    assert_nil @store.read
+  end
+
+  def test_rule_stats_response_is_capped
+    connections = (1..1_005).map do |i|
+      {"rule" => "Domain", "rulePayload" => "host#{i}.example",
+       "upload" => 1, "download" => 1}
+    end
+    mihomo = Object.new
+    response = Struct.new(:code, :body).new(
+      "200", JSON.generate("connections" => connections)
+    )
+    mihomo.define_singleton_method(:request) { |_request| response }
+    mihomo.singleton_class.send(:private, :request)
+    @application.instance_variable_set(:@mihomo, mihomo)
+
+    result = @application.rule_stats({})
+
+    assert_equal 1_005, result["total"]
+    assert_equal true, result["truncated"]
+    assert_equal OpenclashRulesStudio::Application::MAX_RULE_STATS_ROWS,
+                 result["by_rule"].length
+  end
+
+  def test_provider_health_scan_is_capped
+    providers = (1..300).map do |i|
+      {"id" => "p#{i}", "name" => "P#{i}", "type" => "inline",
+       "behavior" => "domain", "payload" => ["+.example.com"],
+       "extra" => {}}
+    end
+    @store.save(
+      {"rules" => [], "providers" => providers, "fake_ip_filters" => []},
+      "any-digest"
+    )
+
+    result = @application.provider_health({})
+
+    assert_equal 300, result["total"]
+    assert_equal true, result["truncated"]
+    assert_equal(
+      OpenclashRulesStudio::Application::MAX_PROVIDER_HEALTH_PROVIDERS,
+      result["providers"].length
+    )
+  end
+
+  # RuleStats' input cap and ProviderHealth's byte budget surface
+  # through the application layer's truncated flags, not just the
+  # row-count/provider-count caps applied there.
+  def test_rule_stats_input_truncation_propagates
+    stats = {
+      available: true, total: 100_000, truncated: true,
+      by_rule: [{rule: "MATCH", type: "MATCH", count: 100_000,
+                 upload: 0, download: 0}]
+    }
+    OpenclashRulesStudio::RuleStats.stub(:fetch, stats) do
+      result = @application.rule_stats({})
+      assert_equal true, result["truncated"]
+      assert_equal 1, result["by_rule"].length
+    end
+  end
+
+  def test_provider_health_row_truncation_propagates
+    rows = [{name: "SyntheticList", updated_at: nil, entries: 3,
+             stale: false, interval: nil, truncated: true}]
+    OpenclashRulesStudio::ProviderHealth.stub(
+      :report, ->(*_args) { rows }
+    ) do
+      result = @application.provider_health({})
+      assert_equal true, result["truncated"]
+      assert_equal true, result["providers"].first["truncated"]
+      assert_equal 3, result["providers"].first["entries"]
+    end
+  end
+
   private
+
+  def write_backup(rules, filters, metadata)
+    directory = File.join(@backup_root, BACKUP_ID)
+    File.write(File.join(directory, "openclash_custom_rules.list"), rules)
+    File.write(
+      File.join(directory, "openclash_custom_fake_filter.list"), filters
+    )
+    File.write(
+      File.join(directory, "metadata.json"),
+      JSON.generate({"created_at" => "2026-12-20T01:02:03Z"}.merge(metadata))
+    )
+  end
 
   def build_application
     application = OpenclashRulesStudio::Application.allocate

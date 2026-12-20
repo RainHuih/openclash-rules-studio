@@ -79,6 +79,104 @@ export function ruleAriaLabel(rule) {
   return `${rule.type || "Rule"} ${rule.payload || "(empty)"} to ${rule.target || "(no target)"}`;
 }
 
+// The LuCI controller caps request bodies at 1 MiB; imports are
+// refused client-side above this many bytes, so an export larger
+// than this cannot be re-imported as-is.
+export const MAX_IMPORT_BYTES = 950000;
+
+export function exportExceedsImportLimit(byteSize, importLimitBytes) {
+  const limit = Number(importLimitBytes);
+  return Number(byteSize) >
+    (Number.isFinite(limit) && limit > 0 ? limit : MAX_IMPORT_BYTES);
+}
+
+// Size facts for an export: the backend envelope is authoritative
+// when it carries them (size_bytes is the pretty-printed envelope
+// size, import_limit_bytes the transport cap it was checked
+// against, exceeds_import_limit the backend's own verdict). Older
+// envelopes without those fields fall back to the client-measured
+// serialized size and MAX_IMPORT_BYTES.
+export function exportSizeInfo(envelope, fallbackByteSize) {
+  const envelopeSize = Number(envelope?.size_bytes);
+  const envelopeLimit = Number(envelope?.import_limit_bytes);
+  const byteSize = Number.isFinite(envelopeSize) && envelopeSize > 0
+    ? envelopeSize
+    : Number(fallbackByteSize) || 0;
+  const importLimitBytes =
+    Number.isFinite(envelopeLimit) && envelopeLimit > 0
+      ? envelopeLimit
+      : MAX_IMPORT_BYTES;
+  const exceedsImportLimit =
+    typeof envelope?.exceeds_import_limit === "boolean"
+      ? envelope.exceeds_import_limit
+      : exportExceedsImportLimit(byteSize, importLimitBytes);
+  return { byteSize, importLimitBytes, exceedsImportLimit };
+}
+
+// Wording must match the backend redaction contract: provider URL
+// credentials and secret fields are redacted, but ordinary fields
+// (rule payload/target/note, provider name/path/payload, filter
+// values) are exported exactly as typed.
+export function exportRedactionNote() {
+  return "Provider URL credentials and secret fields are redacted, " +
+    "but ordinary fields (rule payloads, targets and notes, provider " +
+    "names and paths, filter values) are exported exactly as typed. " +
+    "Check the file before sharing it.";
+}
+
+export function exportConfirmMessage(byteSize, envelope = null) {
+  const info = exportSizeInfo(envelope, byteSize);
+  const sizeKb = Math.ceil(info.byteSize / 1024);
+  const oversize = info.exceedsImportLimit
+    ? `\n\nWarning: this export is ${sizeKb} KB, over the ` +
+      `${Math.floor(info.importLimitBytes / 1024)} KB import limit, so it ` +
+      "cannot be re-imported until it is trimmed."
+    : "";
+  return `Export the draft (${sizeKb} KB)?\n\n${exportRedactionNote()}${oversize}`;
+}
+
+export function exportNotice(byteSize, envelope = null) {
+  const info = exportSizeInfo(envelope, byteSize);
+  if (info.exceedsImportLimit) {
+    return {
+      level: "warning",
+      message: `Draft exported (${Math.ceil(info.byteSize / 1024)} KB), ` +
+        `but it exceeds the ${Math.floor(info.importLimitBytes / 1024)} KB ` +
+        "import limit and cannot be re-imported until trimmed. " +
+        exportRedactionNote()
+    };
+  }
+  return { level: "success", message: `Draft exported. ${exportRedactionNote()}` };
+}
+
+export function batchDeleteConfirmMessage(total, hidden) {
+  const base = `Delete ${total} selected rule${total === 1 ? "" : "s"}?`;
+  return hidden > 0
+    ? `${base} ${hidden} of them ${hidden === 1 ? "is" : "are"} hidden ` +
+      "by the current search filter and will be deleted too."
+    : base;
+}
+
+export function batchFeedbackMessage(operation, count, changed) {
+  const noun = `rule${count === 1 ? "" : "s"}`;
+  if (!changed) {
+    return {
+      level: "warning",
+      message: `No changes: the ${count} selected ${noun} already ` +
+        (operation.kind === "set-target"
+          ? `use target ${operation.target}.`
+          : operation.kind === "enable" ? "are enabled." : "are disabled.")
+    };
+  }
+  const verb = {
+    "set-target": `Target set to ${operation.target} for`,
+    enable: "Enabled",
+    disable: "Disabled",
+    delete: "Deleted"
+  }[operation.kind] || "Updated";
+  return { level: "success", message: `${verb} ${count} selected ${noun}.` };
+}
+
 export function filterRules(rules, query) {
   const needle = String(query || "").trim().toLowerCase();
   if (!needle) return rules;
@@ -90,20 +188,167 @@ export function filterRules(rules, query) {
 // Mihomo reports matched rule types in its own spelling
 // (DomainSuffix, IPCIDR, RuleSet, ...) while draft rules use the
 // config spelling (DOMAIN-SUFFIX, IP-CIDR, RULE-SET). Normalise by
-// dropping separators and case so both sides meet. Domain payloads
-// are case-insensitive; other payloads (provider names, CIDRs,
-// ports) compare verbatim after trimming.
-const DOMAIN_PAYLOAD_TYPES = new Set([
-  "domain", "domainsuffix", "domainkeyword", "geosite"
-]);
-
+// dropping separators and case so both sides meet. Payload
+// canonicalisation mirrors RuleStats.canonical_payload in
+// rule_stats.rb exactly, so a draft rule and the controller's
+// spelling of the same rule produce the same key: DOMAIN /
+// DOMAIN-SUFFIX lose a leading "+."/"." and trailing dot and are
+// lowercased, DOMAIN-KEYWORD / GEOSITE / PROCESS-NAME are
+// lowercased, GEOIP is uppercased, and IP-CIDR / IP-CIDR6 /
+// SRC-IP-CIDR(-6) are masked to their network address with an
+// explicit prefix (bare address -> /32 or /128) and IPv6
+// compression. Unparseable payloads and all other types (provider
+// names, ports) compare verbatim after trimming.
 export function normalizeRuleStatsKey(type, payload) {
   const normalizedType = String(type || "").toLowerCase().replace(/[-_\s]/g, "");
-  let normalizedPayload = String(payload || "").trim();
-  if (DOMAIN_PAYLOAD_TYPES.has(normalizedType)) {
-    normalizedPayload = normalizedPayload.toLowerCase().replace(/\.$/, "");
+  const trimmed = String(payload || "").trim();
+  let normalizedPayload = trimmed;
+  if (trimmed) {
+    let canonical = null;
+    switch (normalizedType) {
+      case "domain":
+      case "domainsuffix":
+        canonical = trimmed.toLowerCase()
+          .replace(/^\+\./, "").replace(/^\./, "").replace(/\.$/, "");
+        break;
+      case "domainkeyword":
+      case "geosite":
+      case "processname":
+        canonical = trimmed.toLowerCase();
+        break;
+      case "geoip":
+        canonical = trimmed.toUpperCase();
+        break;
+      case "ipcidr":
+      case "ipcidr6":
+      case "srcipcidr":
+      case "srcipcidr6":
+        canonical = canonicalCidrPayload(trimmed);
+        break;
+      default:
+        break;
+    }
+    if (canonical) normalizedPayload = canonical;
   }
   return `${normalizedType},${normalizedPayload}`;
+}
+
+// "192.0.2.1/24" -> "192.0.2.0/24", "192.0.2.7" -> "192.0.2.7/32",
+// expanded IPv6 -> compressed masked form. Null when unparseable
+// (zone ids, brackets, leading-zero IPv4, bad prefix), mirroring
+// RuleStats.canonical_cidr so the caller keeps the verbatim
+// spelling instead of guessing.
+function canonicalCidrPayload(payload) {
+  if (payload.includes("%") || payload.startsWith("[") || /\s/.test(payload)) {
+    return null;
+  }
+  const parts = payload.split("/");
+  if (parts.length > 2 || !parts[0]) return null;
+  const address = parts[0];
+  const width = address.includes(":") ? 128 : 32;
+  let prefix;
+  if (parts.length === 2) {
+    if (!/^\d+$/.test(parts[1])) return null;
+    prefix = Number(parts[1]);
+  } else {
+    prefix = width;
+  }
+  if (!(prefix >= 0 && prefix <= width)) return null;
+  const bits = addressBits(address, width);
+  if (bits === null) return null;
+  const shift = BigInt(width - prefix);
+  const network = (bits >> shift) << shift;
+  return `${formatAddress(network, width)}/${prefix}`;
+}
+
+function addressBits(address, width) {
+  if (width === 32) {
+    const bits = ipv4Bits(address);
+    return bits === null ? null : BigInt(bits);
+  }
+  const halves = address.split("::");
+  if (halves.length > 2) return null;
+  let groups;
+  if (halves.length === 2) {
+    const left = ipv6Side(halves[0], false);
+    const right = ipv6Side(halves[1], true);
+    if (left === null || right === null) return null;
+    const missing = 8 - left.length - right.length;
+    if (missing < 1) return null;
+    groups = [...left, ...Array(missing).fill(0), ...right];
+  } else {
+    groups = ipv6Side(address, true);
+    if (groups === null || groups.length !== 8) return null;
+  }
+  return groups.reduce((sum, group) => (sum << 16n) | BigInt(group), 0n);
+}
+
+function ipv6Side(text, allowIpv4) {
+  if (!text) return [];
+  const groups = text.split(":");
+  const values = [];
+  for (let index = 0; index < groups.length; index += 1) {
+    const group = groups[index];
+    if (group.includes(".")) {
+      if (!allowIpv4 || index !== groups.length - 1) return null;
+      const bits = ipv4Bits(group);
+      if (bits === null) return null;
+      // Division, not >>: JS bitwise ops sign-extend above 2^31.
+      values.push(Math.floor(bits / 65536), bits % 65536);
+    } else {
+      if (!/^[0-9a-fA-F]{1,4}$/.test(group)) return null;
+      values.push(parseInt(group, 16));
+    }
+  }
+  return values;
+}
+
+function ipv4Bits(address) {
+  const parts = address.split(".");
+  if (parts.length !== 4) return null;
+  // Reject octal-looking leading zeros, as the backend does.
+  if (!parts.every((part) => /^(0|[1-9]\d*)$/.test(part) && Number(part) <= 255)) {
+    return null;
+  }
+  return parts.reduce((sum, part) => sum * 256 + Number(part), 0);
+}
+
+function formatAddress(bits, width) {
+  if (width === 32) {
+    return [24n, 16n, 8n, 0n]
+      .map((shift) => String((bits >> shift) & 0xffn)).join(".");
+  }
+  const groups = Array.from({ length: 8 }, (_, i) =>
+    Number((bits >> BigInt(112 - 16 * i)) & 0xffffn));
+  return formatIpv6(groups);
+}
+
+// RFC 5952: lowercase, longest run of two or more zero groups
+// compressed to "::" (first such run wins ties).
+function formatIpv6(groups) {
+  let bestStart = -1;
+  let bestLength = 0;
+  let index = 0;
+  while (index < groups.length) {
+    if (groups[index] === 0) {
+      let finish = index;
+      while (finish < groups.length && groups[finish] === 0) finish += 1;
+      if (finish - index > bestLength) {
+        bestStart = index;
+        bestLength = finish - index;
+      }
+      index = finish;
+    } else {
+      index += 1;
+    }
+  }
+  const hex = groups.map((group) => group.toString(16));
+  if (bestLength < 2) return hex.join(":");
+  return `${hex.slice(0, bestStart).join(":")}::${hex.slice(bestStart + bestLength).join(":")}`;
+}
+
+export function ruleSignature(rule) {
+  return normalizeRuleStatsKey(rule?.type, rule?.payload);
 }
 
 // Map of rule id -> current connection count, from a rule-stats
@@ -111,7 +356,11 @@ export function normalizeRuleStatsKey(type, payload) {
 // count}]}). Unavailable/malformed stats yield an empty map, which
 // hides every badge. Duplicate draft rules share the count of their
 // TYPE,payload pair (the controller cannot tell them apart).
-export function matchRuleStats(rules, stats) {
+// Disabled rules never show hits. When loadedSignatures (Map of
+// rule id -> signature captured at the last state load) is given,
+// rules added or edited since that load are not yet live, so they
+// must not borrow the live rule's connections either.
+export function matchRuleStats(rules, stats, loadedSignatures = null) {
   const counts = new Map();
   if (!stats?.available || !Array.isArray(stats.by_rule)) return counts;
   const byKey = new Map();
@@ -125,7 +374,10 @@ export function matchRuleStats(rules, stats) {
     byKey.set(key, (byKey.get(key) || 0) + (Number(row.count) || 0));
   });
   (Array.isArray(rules) ? rules : []).forEach((rule) => {
-    const count = byKey.get(normalizeRuleStatsKey(rule.type, rule.payload));
+    if (rule.enabled === false) return;
+    const key = normalizeRuleStatsKey(rule.type, rule.payload);
+    if (loadedSignatures && loadedSignatures.get(rule.id) !== key) return;
+    const count = byKey.get(key);
     if (count) counts.set(rule.id, count);
   });
   return counts;
@@ -135,13 +387,26 @@ export function matchRuleStats(rules, stats) {
 // carry rule ids, so the badge stays on its rule across reorders;
 // the "#N" is the shadowing rule's current 1-based position, and
 // the badge disappears if that rule was deleted. Falls back to
-// index matching when ids are absent (older state payloads).
+// index matching when ids are absent (older state payloads). When
+// the earliest covering rule is an unmanaged line (shadowed_by is
+// null and shadowed_by_unmanaged is set) there is no managed "#N"
+// to point at, so the badge names the unmanaged rule instead of
+// disappearing.
 export function shadowBadgeFor(rule, index, rules, warnings) {
-  if (!Array.isArray(warnings)) return null;
+  if (!Array.isArray(warnings) || rule.enabled === false) return null;
   const warning = warnings.find((entry) =>
     entry && (entry.id ? entry.id === rule.id : entry.index === index)
   );
   if (!warning) return null;
+  if (warning.shadowed_by_unmanaged) {
+    return {
+      text: "\u26a0 Shadowed by unmanaged rule \u2014 never matches",
+      ariaLabel: "Shadowed by unmanaged rule \u2014 never matches",
+      title: warning.message ||
+        "An unmanaged rule ahead of this one already matches, " +
+        "so this rule can never match"
+    };
+  }
   let shadowedBy = warning.shadowed_by;
   if (warning.shadowed_by_id) {
     const position = (Array.isArray(rules) ? rules : [])
@@ -151,13 +416,16 @@ export function shadowBadgeFor(rule, index, rules, warnings) {
   }
   if (!Number.isInteger(shadowedBy) || shadowedBy < 0) return null;
   return {
-    text: `\u26a0 Shadowed by #${shadowedBy + 1}`,
+    text: `\u26a0 Shadowed by #${shadowedBy + 1} \u2014 never matches`,
+    ariaLabel: `Shadowed by rule #${shadowedBy + 1} \u2014 never matches`,
     title: warning.message || "This rule can never match"
   };
 }
 
+// Rule stats count connections open right now, not a cumulative
+// hit total; the badge says so in visible text, not only a title.
 export function hitBadgeText(count) {
-  return count === 1 ? "1 hit" : `${count} hits`;
+  return count === 1 ? "1 current connection" : `${count} current connections`;
 }
 
 export function renderRulesWorkspace(state, handlers) {
@@ -177,7 +445,7 @@ export function renderRulesWorkspace(state, handlers) {
     <div class="rs-actions rs-rule-toolbar-actions">
       <input id="rs-rule-search" class="rs-rule-search" type="search" placeholder="Search rules" aria-label="Search rules">
       <button id="rs-select-rules" class="cbi-button" type="button" aria-pressed="${selectMode}">${selectMode ? "Done" : "Select"}</button>
-      <button id="rs-export-draft" class="cbi-button" type="button">Export draft</button>
+      <button id="rs-export-draft" class="cbi-button" type="button" title="Provider URL credentials and secret fields are redacted; ordinary fields are exported as typed">Export draft</button>
       <button id="rs-import-draft" class="cbi-button" type="button">Import draft</button>
       <input id="rs-import-file" type="file" accept="application/json,.json" hidden>
       <button id="rs-add-rule" class="cbi-button cbi-button-apply" type="button">Add rule</button>
@@ -210,7 +478,9 @@ export function renderRulesWorkspace(state, handlers) {
     root.appendChild(bulkBar(state, selectedIds, handlers));
   }
 
-  const hitCounts = matchRuleStats(state.draft.rules, state.ruleStats);
+  const hitCounts = matchRuleStats(
+    state.draft.rules, state.ruleStats, state.loadedRuleSignatures || null
+  );
   const list = document.createElement("div");
   list.className = "rs-rule-list";
   const visible = new Set(filterRules(state.draft.rules, query).map((rule) => rule.id));
@@ -262,12 +532,21 @@ export function ruleTypeCategory(type) {
 function bulkBar(state, selectedIds, handlers) {
   const bar = document.createElement("div");
   bar.className = "rs-bulk-bar";
+  const visibleIds = new Set(
+    filterRules(state.draft.rules, state.ruleQuery || "").map((rule) => rule.id)
+  );
+  const hiddenCount = [...selectedIds].filter((id) => !visibleIds.has(id)).length;
   const count = document.createElement("span");
   count.className = "rs-bulk-count";
-  count.textContent = `${selectedIds.size} selected`;
+  count.setAttribute("aria-live", "polite");
+  count.textContent = `${selectedIds.size} selected` +
+    (hiddenCount ? ` (${hiddenCount} hidden by search)` : "");
   const targetSelect = document.createElement("select");
+  targetSelect.dataset.bulkTarget = "";
   targetSelect.setAttribute("aria-label", "Bulk target policy group");
-  targetOptions(state.groups, undefined, "Choose target\u2026").forEach((optionModel) => {
+  // The chosen bulk target lives in app state so a re-render (rule
+  // toggle, autosave) does not reset it back to the placeholder.
+  targetOptions(state.groups, state.bulkTarget || undefined, "Choose target\u2026").forEach((optionModel) => {
     const option = document.createElement("option");
     option.value = optionModel.value;
     option.textContent = optionModel.label;
@@ -285,9 +564,12 @@ function bulkBar(state, selectedIds, handlers) {
     element.addEventListener("click", () => handlers.batch?.(operation()));
     return element;
   };
+  targetSelect.addEventListener("change", () =>
+    handlers.bulkTargetChanged?.(targetSelect.value));
   const done = document.createElement("button");
   done.type = "button";
   done.className = "cbi-button";
+  done.dataset.bulkDone = "";
   done.textContent = "Done";
   done.addEventListener("click", () => handlers.toggleSelectMode?.());
   bar.append(
@@ -316,7 +598,7 @@ function ruleRow(rule, index, state, hitCounts, selectedIds, handlers) {
     grip.className = "rs-select-checkbox";
     grip.checked = selectedIds.has(rule.id);
     grip.setAttribute("aria-label", `Select ${ruleAriaLabel(rule)}`);
-    grip.addEventListener("change", () => handlers.toggleSelected?.(rule.id));
+    grip.addEventListener("change", () => handlers.toggleSelected?.(rule.id, "checkbox"));
     if (grip.checked) row.classList.add("is-selected");
   } else {
     grip = document.createElement("span");
@@ -338,7 +620,6 @@ function ruleRow(rule, index, state, hitCounts, selectedIds, handlers) {
   const summary = document.createElement("button");
   summary.type = "button";
   summary.className = "rs-rule-summary";
-  summary.setAttribute("aria-label", `Edit ${ruleAriaLabel(rule)}`);
   const type = document.createElement("strong");
   type.className = `rs-rule-type rs-type-badge rs-type-${ruleTypeCategory(rule.type)}`;
   type.textContent = rule.type;
@@ -363,12 +644,25 @@ function ruleRow(rule, index, state, hitCounts, selectedIds, handlers) {
     const badge = document.createElement("span");
     badge.className = "rs-shadow-badge";
     badge.textContent = shadow.text;
+    badge.setAttribute("aria-label", shadow.ariaLabel || shadow.text);
     badge.title = shadow.title;
     badges.appendChild(badge);
   }
   summary.append(type, payload, badges, target);
+  // The aria-label replaces the button's text content for screen
+  // readers, so badge meaning is folded into it; in select mode the
+  // action is Select/Deselect, never Edit.
+  const badgeText = [...badges.children]
+    .map((badge) => badge.getAttribute("aria-label") || badge.textContent)
+    .join(". ");
+  const actionLabel = state.selectMode
+    ? `${selectedIds.has(rule.id) ? "Deselect" : "Select"} ${ruleAriaLabel(rule)}`
+    : `Edit ${ruleAriaLabel(rule)}`;
+  summary.setAttribute(
+    "aria-label", badgeText ? `${actionLabel}. ${badgeText}` : actionLabel
+  );
   summary.addEventListener("click", () => {
-    if (state.selectMode) handlers.toggleSelected?.(rule.id);
+    if (state.selectMode) handlers.toggleSelected?.(rule.id, "summary");
     else handlers.edit(rule);
   });
 

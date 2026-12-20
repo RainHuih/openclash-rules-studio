@@ -85,7 +85,30 @@ class ProviderHealthTest < Minitest::Test
     end
   end
 
-  def test_openclash_absolute_path_maps_onto_config_dir
+  # Relative provider paths resolve under the Mihomo home, not
+  # under a config/ subdirectory holding the runtime config file:
+  # a decoy file there must not be picked up.
+  def test_relative_path_resolves_under_home_not_config_subdir
+    Dir.mktmpdir do |home|
+      write_provider(home, "config/rule_provider/ads.yaml",
+                     yaml_payload("+.decoy.example.com"), NOW - 60)
+      providers = [{"name" => "ads", "type" => "http", "format" => "yaml",
+                    "path" => "./rule_provider/ads.yaml",
+                    "interval" => 3600}]
+      row = ProviderHealth.report(providers, home, now: NOW)[0]
+      assert_nil row[:updated_at]
+      assert_equal true, row[:stale]
+
+      write_provider(home, "rule_provider/ads.yaml",
+                     yaml_payload("+.example.com", "+.example.org"),
+                     NOW - 60)
+      row = ProviderHealth.report(providers, home, now: NOW)[0]
+      assert_equal 2, row[:entries]
+      assert_equal false, row[:stale]
+    end
+  end
+
+  def test_openclash_absolute_path_maps_onto_home_dir
     Dir.mktmpdir do |root|
       write_provider(root, "rule_provider/ads.yaml",
                      yaml_payload("+.example.com"), NOW - 60)
@@ -155,6 +178,28 @@ class ProviderHealthTest < Minitest::Test
     end
   end
 
+  def test_yaml_flow_payload_and_comment_items_counted_correctly
+    Dir.mktmpdir do |root|
+      write_provider(root, "rule_provider/flow.yaml",
+                     "payload: [+.example.com,\n  +.example.org] # lists\n",
+                     NOW - 60)
+      write_provider(root, "rule_provider/quoted.yaml",
+                     "payload: [\"DOMAIN-SUFFIX,example.com\", " \
+                     "\"DOMAIN,www.example.org\"]\n",
+                     NOW - 60)
+      write_provider(root, "rule_provider/block.yaml",
+                     "\"payload\":\n  - +.example.com\n" \
+                     "  - # not an entry\n  - +.example.org\n",
+                     NOW - 60)
+      providers = %w[flow quoted block].map do |name|
+        {"name" => name, "type" => "http", "format" => "yaml",
+         "path" => "./rule_provider/#{name}.yaml"}
+      end
+      rows = ProviderHealth.report(providers, root, now: NOW)
+      assert_equal [2, 2, 2], rows.map { |row| row[:entries] }
+    end
+  end
+
   def test_entries_are_capped
     Dir.mktmpdir do |root|
       entries = Array.new(ProviderHealth::MAX_ENTRIES + 5) do |i|
@@ -164,8 +209,9 @@ class ProviderHealthTest < Minitest::Test
                      entries.join("\n") + "\n", NOW - 60)
       providers = [{"name" => "big", "type" => "http", "format" => "text",
                     "path" => "./rule_provider/big.list"}]
-      assert_equal ProviderHealth::MAX_ENTRIES,
-                   ProviderHealth.report(providers, root, now: NOW)[0][:entries]
+      row = ProviderHealth.report(providers, root, now: NOW)[0]
+      assert_equal ProviderHealth::MAX_ENTRIES, row[:entries]
+      assert_equal true, row[:truncated]
     end
   end
 
@@ -208,6 +254,89 @@ class ProviderHealthTest < Minitest::Test
     assert_equal [], ProviderHealth.report(nil, "/tmp", now: NOW)
     assert_equal [], ProviderHealth.report("junk", "/tmp", now: NOW)
     assert_equal [], ProviderHealth.report([nil, "junk"], "/tmp", now: NOW)
+  end
+
+  # One report-wide byte budget across providers: later providers
+  # get a partial count, then no count, both flagged truncated --
+  # the per-file cap alone would let 10k providers multiply it.
+  def test_total_byte_budget_caps_reads_across_providers
+    Dir.mktmpdir do |root|
+      content = Array.new(10) { "+.a.example.com" }.join("\n") + "\n"
+      assert_equal 160, content.bytesize
+      providers = %w[one two three].map do |name|
+        write_provider(root, "rule_provider/#{name}.list", content,
+                       NOW - 60)
+        {"name" => name, "type" => "http", "format" => "text",
+         "path" => "./rule_provider/#{name}.list", "interval" => 3600}
+      end
+
+      rows = ProviderHealth.report(providers, root, now: NOW,
+                                   max_total_bytes: 200)
+      assert_equal [10, 3, nil], rows.map { |row| row[:entries] }
+      assert_equal [false, true, true],
+                   rows.map { |row| row[:truncated] }
+      # Budget exhaustion does not hide freshness: mtime/stale are
+      # still reported for the unscanned provider.
+      refute_nil rows[2][:updated_at]
+      assert_equal false, rows[2][:stale]
+
+      # A budget exactly covering the file is not truncation.
+      row = ProviderHealth.report([providers[0]], root, now: NOW,
+                                  max_total_bytes: 160)[0]
+      assert_equal 10, row[:entries]
+      assert_equal false, row[:truncated]
+    end
+  end
+
+  # A provider file that is one huge line must not be loaded whole:
+  # the retained line is capped, the entry still counts, following
+  # lines are still scanned, and the row is flagged truncated.
+  def test_huge_single_line_is_capped_not_loaded_whole
+    Dir.mktmpdir do |root|
+      write_provider(root, "rule_provider/huge.list",
+                     "#{'a' * 5000}\n+.example.com\n", NOW - 60)
+      providers = [{"name" => "huge", "type" => "http",
+                    "format" => "text",
+                    "path" => "./rule_provider/huge.list"}]
+      row = ProviderHealth.report(providers, root, now: NOW,
+                                  max_line_bytes: 1024)[0]
+      assert_equal 2, row[:entries]
+      assert_equal true, row[:truncated]
+    end
+  end
+
+  def test_huge_flow_payload_line_counts_lower_bound
+    Dir.mktmpdir do |root|
+      items = Array.new(100) { |i| "+.h#{i}.example.com" }
+      write_provider(root, "rule_provider/flow.yaml",
+                     "payload: [#{items.join(', ')}]\n", NOW - 60)
+      providers = [{"name" => "flow", "type" => "http",
+                    "format" => "yaml",
+                    "path" => "./rule_provider/flow.yaml"}]
+      row = ProviderHealth.report(providers, root, now: NOW,
+                                  max_line_bytes: 64)[0]
+      assert_equal true, row[:truncated]
+      assert_operator row[:entries], :>=, 1
+      assert_operator row[:entries], :<, 100
+    end
+  end
+
+  # 10k inline providers share the same budget instead of each
+  # scanning its payload in full.
+  def test_many_inline_providers_share_the_budget
+    providers = Array.new(10_000) do |i|
+      {"name" => "p#{i}", "type" => "inline",
+       "payload" => ["+.example.com"]}
+    end
+    rows = ProviderHealth.report(providers, "/nonexistent", now: NOW,
+                                 max_total_bytes: 1400)
+    assert_equal 10_000, rows.length
+    assert_equal 10_000, rows.map { |row| row[:name] }.uniq.length
+    counted = rows.sum { |row| row[:entries] || 0 }
+    assert_operator counted, :<=, 101
+    assert_operator rows.count { |row| row[:truncated] }, :>=, 9_900
+    assert_equal false, rows.first[:truncated]
+    assert_equal 1, rows.first[:entries]
   end
 
   def test_symbol_keys_and_epoch_now

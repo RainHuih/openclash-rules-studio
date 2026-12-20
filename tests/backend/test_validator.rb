@@ -227,6 +227,42 @@ class ValidatorTest < Minitest::Test
     assert_equal ["invalid_provider_shape"], codes
   end
 
+  def test_rejects_duplicate_rule_ids
+    draft = base_draft(
+      "rules" => [
+        rule("DIRECT").merge("id" => "dup"),
+        rule("DIRECT").merge("id" => "other"),
+        rule("DIRECT").merge("id" => "dup"),
+        rule("DIRECT").merge("id" => nil),
+        rule("DIRECT").merge("id" => "")
+      ]
+    )
+    findings = @validator.validate(draft, ["DIRECT"])
+                          .select { |f| f["code"] == "duplicate_rule_id" }
+
+    assert_equal ["rules[2].id"], findings.map { |f| f["path"] }
+    assert_equal ["error"], findings.map { |f| f["level"] }
+  end
+
+  def test_rejects_private_health_check_url
+    draft = base_draft(
+      "providers" => [
+        provider("P").merge(
+          "extra" => {
+            "health-check" => {
+              "enable" => true, "url" => "http://127.0.0.1:9090/version"
+            }
+          }
+        )
+      ]
+    )
+    findings = @validator.validate(draft, ["DIRECT"])
+
+    assert_equal ["private_url"], findings.map { |f| f["code"] }
+    assert_equal ["providers[0].extra.health-check.url"],
+                 findings.map { |f| f["path"] }
+  end
+
   private
 
   def base_draft(overrides = {})
@@ -238,8 +274,9 @@ class ValidatorTest < Minitest::Test
   end
 
   def rule(target, type = "DOMAIN")
+    @rule_sequence = (@rule_sequence || 0) + 1
     {
-      "id" => "r1",
+      "id" => "r#{@rule_sequence}",
       "enabled" => true,
       "type" => type,
       "payload" => "example.com",

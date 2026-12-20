@@ -2,8 +2,8 @@ require_relative "test_helper"
 require_relative "../../package/luci-app-openclash-rules-studio/root/usr/libexec/openclash-rules-studio/lib/shadow_rules"
 
 class ShadowRulesTest < Minitest::Test
-  def analyze(rules)
-    OpenclashRulesStudio::ShadowRules.analyze(rules)
+  def analyze(rules, unmanaged = nil)
+    OpenclashRulesStudio::ShadowRules.analyze(rules, unmanaged)
   end
 
   # [[index, shadowed_by], ...] for compact assertions.
@@ -25,8 +25,9 @@ class ShadowRulesTest < Minitest::Test
 
     assert_equal [[1, 0], [3, 2], [5, 4], [7, 6]],
                  warnings.map { |w| [w[:index], w[:shadowed_by]] }
-    assert_equal %i[code index message shadowed_by],
+    assert_equal %i[code index message shadowed_by shadowed_by_unmanaged],
                  warnings.first.keys.sort
+    assert_equal [false], warnings.map { |w| w[:shadowed_by_unmanaged] }.uniq
     assert_equal ["shadowed_rule"], warnings.map { |w| w[:code] }.uniq
     assert_includes warnings.first[:message], "index 1"
     assert_includes warnings.first[:message], "index 0"
@@ -267,6 +268,195 @@ class ShadowRulesTest < Minitest::Test
     rules << rule("DOMAIN", "unrelated.example.org", "Proxy")
 
     assert_equal [[4_000, 1_999], [4_001, 3_999]], pairs(rules)
+  end
+
+  # PASS/PASS-RULE: Mihomo skips the rule and keeps matching, so it
+  # must never shadow a later rule -- not as a suffix, not as an
+  # exact duplicate, and not even as MATCH,PASS.
+  def test_pass_targets_do_not_shadow
+    assert_equal [], pairs([
+      rule("DOMAIN-SUFFIX", "example.com", "PASS"),
+      rule("DOMAIN", "www.example.com", "Proxy"),
+      rule("DOMAIN-SUFFIX", "sub.example.com", "Proxy")
+    ])
+    assert_equal [], pairs([
+      rule("DOMAIN", "example.com", "PASS-RULE"),
+      rule("DOMAIN", "example.com", "Proxy")
+    ])
+    assert_equal [], pairs([
+      rule("MATCH", "PASS"),
+      rule("DOMAIN", "example.com", "Proxy")
+    ])
+    assert_equal [], pairs([
+      { "type" => "MATCH", "payload" => "", "target" => "PASS",
+        "enabled" => true, "options" => [] },
+      rule("DOMAIN", "example.com", "Proxy")
+    ])
+    assert_equal [], pairs([
+      rule("IP-CIDR", "192.0.2.0/24", "PASS"),
+      rule("IP-CIDR", "192.0.2.128/25", "Proxy")
+    ])
+    # A later terminating cover still shadows, and a PASS-target
+    # rule covered by an earlier terminating rule is itself dead.
+    assert_equal [[2, 1]], pairs([
+      rule("DOMAIN-SUFFIX", "example.com", "PASS"),
+      rule("DOMAIN-SUFFIX", "example.com", "DIRECT"),
+      rule("DOMAIN", "www.example.com", "Proxy")
+    ])
+    assert_equal [[1, 0]], pairs([
+      rule("DOMAIN-SUFFIX", "example.com", "DIRECT"),
+      rule("DOMAIN", "www.example.com", "PASS")
+    ])
+  end
+
+  # Options are honoured for every cover kind: an earlier restricted
+  # rule does not shadow a later unrestricted one, and unknown
+  # options on either side suppress the warning.
+  def test_options_prevent_false_positives_beyond_cidr
+    # Earlier no-resolve suffix vs later plain DOMAIN.
+    assert_equal [], pairs([
+      rule("DOMAIN-SUFFIX", "example.com", "DIRECT", ["no-resolve"]),
+      rule("DOMAIN", "www.example.com", "Proxy")
+    ])
+    # Optionless earlier, later only adds the no-resolve restriction.
+    assert_equal [[1, 0]], pairs([
+      rule("DOMAIN-SUFFIX", "example.com"),
+      rule("DOMAIN", "www.example.com", "Proxy", ["no-resolve"])
+    ])
+    # Identical options cover; differing unknown options do not.
+    assert_equal [[1, 0]], pairs([
+      rule("DOMAIN", "example.com", "DIRECT", ["src"]),
+      rule("DOMAIN", "example.com", "Proxy", ["src"])
+    ])
+    assert_equal [], pairs([
+      rule("DOMAIN", "example.com", "DIRECT", ["src"]),
+      rule("DOMAIN", "example.com", "Proxy")
+    ])
+    assert_equal [], pairs([
+      rule("DOMAIN", "example.com"),
+      rule("DOMAIN", "example.com", "Proxy", ["src"])
+    ])
+    assert_equal [], pairs([
+      rule("DOMAIN-KEYWORD", "track", "DIRECT", ["no-resolve"]),
+      rule("DOMAIN-KEYWORD", "tracker", "Proxy")
+    ])
+    assert_equal [], pairs([
+      rule("RULE-SET", "ads", "DIRECT", ["no-resolve"]),
+      rule("RULE-SET", "ads", "Proxy")
+    ])
+  end
+
+  def test_process_name_case_and_src_cidr_masking_duplicates
+    assert_equal [[1, 0]], pairs([
+      rule("PROCESS-NAME", "Curl", "DIRECT"),
+      rule("PROCESS-NAME", "curl", "Proxy")
+    ])
+    assert_equal [[1, 0]], pairs([
+      rule("SRC-IP-CIDR", "192.0.2.1/24", "DIRECT"),
+      rule("SRC-IP-CIDR", "192.0.2.0/24", "Proxy")
+    ])
+  end
+
+  # Unmanaged lines participate as covering rules in rendered order:
+  # managed rules after an unmanaged MATCH warn, with
+  # shadowed_by nil + shadowed_by_unmanaged true.
+  def test_unmanaged_match_shadows_later_managed_rules
+    rules = [
+      rule("DOMAIN", "before.example.com"),
+      rule("DOMAIN", "after.example.com", "Proxy"),
+      rule("DOMAIN-SUFFIX", "later.example.org", "Proxy")
+    ]
+    unmanaged = [{
+      "slot" => 1,
+      "after_id" => rules[0]["id"],
+      "before_id" => rules[1]["id"],
+      "line" => "    - MATCH,Proxy"
+    }]
+    warnings = analyze(rules, unmanaged)
+    assert_equal [[1, nil], [2, nil]],
+                 warnings.map { |w| [w[:index], w[:shadowed_by]] }
+    assert_equal [true, true],
+                 warnings.map { |w| w[:shadowed_by_unmanaged] }
+    assert_includes warnings.first[:message], "unmanaged"
+  end
+
+  def test_unmanaged_suffix_and_slot_fallback
+    rules = [rule("DOMAIN", "www.example.com", "Proxy")]
+    # Old drafts carry only a slot; slot 0 puts the line first.
+    warnings = analyze(rules, [{
+      "slot" => 0, "line" => "    - DOMAIN-SUFFIX,example.com,DIRECT"
+    }])
+    assert_equal [[0, nil]],
+                 warnings.map { |w| [w[:index], w[:shadowed_by]] }
+    # A trailing unmanaged MATCH (before_id nil) stays last, so the
+    # managed rule before it is reachable.
+    assert_equal [], analyze(rules, [{
+      "slot" => 1, "after_id" => rules[0]["id"], "before_id" => nil,
+      "line" => "    - MATCH,Proxy"
+    }]).map { |w| w[:index] }
+    # Legacy bare-string lines render after all managed rules.
+    assert_equal [], analyze(rules, ["    - MATCH,Proxy"])
+  end
+
+  def test_unmanaged_comments_disabled_logical_and_pass_do_not_cover
+    rules = [rule("DOMAIN", "www.example.com", "Proxy")]
+    [
+      "    # - MATCH,Proxy",
+      "    # rules-studio-disabled: MATCH,Proxy",
+      "",
+      "    - AND,((DOMAIN,example.com)),Proxy",
+      "    - MATCH,PASS",
+      "    - DOMAIN-SUFFIX,example.com,PASS",
+      "    - GEOIP,CN,Proxy"
+    ].each do |line|
+      warnings = analyze(rules, [{"slot" => 0, "line" => line}])
+      assert_equal [], warnings, "expected no warning for #{line.inspect}"
+    end
+    # Quoted whole-scalar unmanaged line still parses.
+    warnings = analyze(rules, [{
+      "slot" => 0, "line" => "    - 'DOMAIN-SUFFIX,example.com,DIRECT'"
+    }])
+    assert_equal [0], warnings.map { |w| w[:index] }
+  end
+
+  def test_managed_cover_wins_when_earlier_than_unmanaged
+    rules = [
+      rule("DOMAIN-SUFFIX", "example.com"),
+      rule("DOMAIN", "www.example.com", "Proxy")
+    ]
+    warnings = analyze(rules, [{
+      "slot" => 2, "after_id" => rules[1]["id"], "before_id" => nil,
+      "line" => "    - MATCH,Proxy"
+    }])
+    assert_equal [[1, 0]],
+                 warnings.map { |w| [w[:index], w[:shadowed_by]] }
+    assert_equal [false], warnings.map { |w| w[:shadowed_by_unmanaged] }
+  end
+
+  # 20k long-domain rules (suffixes, domains and varied-length
+  # keywords near the 253-char cap) must not take seconds: suffixes
+  # are trie-indexed and keyword probing is budgeted.
+  def test_20k_long_domain_rules_stay_fast
+    long_domain = lambda do |i|
+      (["host#{i}"] + Array.new(28) { |j| "label#{(i + j) % 97}" } +
+        ["example", "test"]).join(".")
+    end
+    rules = []
+    7_000.times { |i| rules << rule("DOMAIN-SUFFIX", long_domain.call(i)) }
+    7_000.times { |i| rules << rule("DOMAIN", long_domain.call(i + 7_000)) }
+    6_000.times do |i|
+      rules << rule("DOMAIN-KEYWORD", "keyword#{i}-" + "x" * (i % 230))
+    end
+    rules << rule("DOMAIN", "www.#{long_domain.call(0)}", "Proxy")
+
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    warnings = analyze(rules)
+    elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+
+    assert_equal [[20_000, 0]],
+                 warnings.map { |w| [w[:index], w[:shadowed_by]] }
+    assert_operator elapsed, :<, 2.0,
+                    "20k long-domain rules took #{elapsed.round(3)}s"
   end
 
   private

@@ -34,10 +34,27 @@ module OpenclashRulesStudio
 
     private
 
+    # Only list items inside the top-level `rules:` section are
+    # rules. Scanning every indented "- ..." line in the file also
+    # harvested provider header values ("Authorization:\n  - Bearer
+    # ..."), inline payload entries and other nested lists, and
+    # reported them as rule changes -- a bare header secret has no
+    # credential key context left for Redactor.text to mask, so it
+    # leaked verbatim into the preview / backup-diff. The unified
+    # diff still shows those sections, redacted as whole text with
+    # their block context intact.
     def parse_rules(text)
       entries = []
+      section = nil
       text.lines.each_with_index do |line, index|
-        match = line.match(/^\s+-\s+(.+?)\s*$/)
+        if (header = line.match(/\A([A-Za-z0-9_-]+|"[^"\n]+"|'[^'\n]+')\s*:(?:\s|\z)/))
+          section = header[1].delete_prefix('"').delete_suffix('"')
+                             .delete_prefix("'").delete_suffix("'")
+          next
+        end
+        next unless section == "rules"
+
+        match = line.match(/^\s*-\s+(.+?)\s*$/)
         next unless match
 
         value = match[1].sub(/\s+#.*$/, "")
@@ -204,16 +221,23 @@ module OpenclashRulesStudio
     end
 
     def compare_filters(before, after)
-      before_values = before.map { |entry| entry["value"] }
-      after_values = after.map { |entry| entry["value"] }
+      # Hash sets, not Array#include? scans: filter lists run to
+      # tens of thousands of entries and the nested scan made
+      # preview/backup-diff quadratic in the list size.
+      before_values = before.each_with_object({}) do |entry, set|
+        set[entry["value"]] = true
+      end
+      after_values = after.each_with_object({}) do |entry, set|
+        set[entry["value"]] = true
+      end
       changes = []
 
       before.each_with_index do |entry, index|
-        next if after_values.include?(entry["value"])
+        next if after_values.key?(entry["value"])
         changes << change("removed", index, entry["value"], nil, "filters")
       end
       after.each_with_index do |entry, index|
-        next if before_values.include?(entry["value"])
+        next if before_values.key?(entry["value"])
         changes << change("added", index, nil, entry["value"], "filters")
       end
       changes
@@ -267,8 +291,12 @@ module OpenclashRulesStudio
       # first hid the block-list/mapping structure from the redactor
       # and leaked header secrets in the preview -- including context
       # items whose credential key line fell outside the hunk.
-      redacted_before = Redactor.text(before)
-      redacted_after = Redactor.text(after)
+      # Header blocks get structured redaction first: every value
+      # under a `header:` mapping is a credential whatever the
+      # header name is (X-Custom: <bare secret> has no sensitive
+      # key for Redactor.text to key on).
+      redacted_before = Redactor.text(redact_header_blocks(before))
+      redacted_after = Redactor.text(redact_header_blocks(after))
       if redacted_before == redacted_after
         return redacted_only_diff(before, after, redacted_before)
       end
@@ -386,6 +414,79 @@ module OpenclashRulesStudio
 
     def context_line(line)
       " #{line.chomp}\n"
+    end
+
+    # Mask every value inside a `header:`/`headers:` mapping block
+    # (provider request headers), keeping key names and structure
+    # so the diff still shows which header changed. Inline/flow
+    # header values are masked wholesale. Lines outside header
+    # blocks pass through untouched for Redactor.text.
+    # Header names whose values are not credentials and stay
+    # visible in the diff (User-Agent is the common provider
+    # header); every other header value is masked.
+    BENIGN_HEADERS = %w[
+      user-agent accept accept-encoding accept-language content-type
+    ].freeze
+
+    def redact_header_blocks(text)
+      header_indent = nil
+      benign_indent = nil
+      text.lines.map do |line|
+        stripped = line.strip
+        indent = line[/\A[ \t]*/].length
+        if header_indent && !stripped.empty? && indent <= header_indent
+          header_indent = nil
+          benign_indent = nil
+        end
+        # A benign header's list items may sit at the key's own
+        # indent (YAML block sequences), so only a following
+        # mapping key at or above that indent ends the benign run.
+        if benign_indent && !stripped.empty? &&
+           !stripped.start_with?("- ") && indent <= benign_indent
+          benign_indent = nil
+        end
+
+        if header_indent.nil?
+          match = line.match(
+            /\A([ \t]*)(-\s+)?(["']?headers?["']?[ \t]*:[ \t]*)(.*?)\r?\n?\z/i
+          )
+          next line unless match
+
+          value = match[4].sub(/\s+#.*\z/, "")
+          if value.empty?
+            header_indent = indent + (match[2] ? match[2].length : 0)
+            line
+          else
+            "#{match[1]}#{match[2]}#{match[3]}[REDACTED]\n"
+          end
+        elsif stripped.empty?
+          line
+        elsif benign_indent
+          line # list/scalar value of a benign header (User-Agent)
+        elsif stripped.start_with?("#")
+          "#{line[/\A[ \t]*/]}# [REDACTED]\n"
+        elsif (match = line.match(/\A([ \t]*(?:-\s+)?(["']?)([^:\n]+?)\2[ \t]*:[ \t]*)(.+?)\r?\n?\z/))
+          # Mapping entry inside the block: keep the key, mask the
+          # value (a trailing comment goes with it -- it may quote
+          # the credential), unless the header is a benign one.
+          if BENIGN_HEADERS.include?(match[3].strip.downcase)
+            line
+          else
+            "#{match[1]}[REDACTED]\n"
+          end
+        elsif (match = line.match(/\A([ \t]*-\s+)(.+?)\r?\n?\z/))
+          "#{match[1]}[REDACTED]\n"
+        elsif (match = line.match(/\A[ \t]*(?:-\s+)?(["']?)([^:\n]+?)\1[ \t]*:[ \t]*\r?\n?\z/))
+          # Nested key with a block value below it; remember a
+          # benign key so its list values stay visible.
+          if BENIGN_HEADERS.include?(match[2].strip.downcase)
+            benign_indent = indent
+          end
+          line
+        else
+          "#{line[/\A[ \t]*/]}[REDACTED]\n"
+        end
+      end.join
     end
   end
 end

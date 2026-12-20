@@ -5,19 +5,27 @@ module OpenclashRulesStudio
   # Export/import shape for a draft, deliberately mirroring the two
   # mechanisms Application already has instead of inventing new ones:
   #
-  # * Export redacts exactly like Application#public_draft (the state
-  #   response): provider URLs through Redactor.url with
+  # * Export redacts like Application#public_draft (the state
+  #   response) -- provider URLs through Redactor.url with
   #   "url_redacted" => true only when something was actually
-  #   stripped, provider extra/_raw and unknown entry fields through
-  #   the placeholder mechanism (sensitive keys wholesale
-  #   "[REDACTED]", other strings through Redactor.text), and known
-  #   ordinary fields (rule payload/target/note, filter value,
-  #   provider name/path/payload, ...) verbatim -- the same trade-off
-  #   public_draft documents: a secret pasted into an ordinary field
-  #   is exported as typed, because masking it would destroy the
-  #   value on re-import with no restore path. Server-owned fields
-  #   (revision, base_digest, timestamps, state, unmanaged layout)
-  #   are not exported at all.
+  #   stripped, provider extra/_raw and unknown entry fields
+  #   through the placeholder mechanism (sensitive keys wholesale
+  #   "[REDACTED]", other strings through Redactor.text) -- and
+  #   then goes further, because an export file leaves the router:
+  #   the free-text known fields a secret can be pasted into (rule
+  #   note/options/payload, provider path/proxy/payload, filter
+  #   leading comments) also pass through Redactor.text, so a
+  #   credential-shaped substring there ("token=...", an
+  #   Authorization line, a URL with userinfo/query, a
+  #   token/<secret>/ path segment) is masked in the file even
+  #   though public_draft shows it back to the authenticated
+  #   owner verbatim. The trade-off is export-only data loss for
+  #   credential-shaped ordinary values (a DOMAIN-KEYWORD payload
+  #   of "token=promo" exports masked and re-imports masked);
+  #   identifiers that must round-trip (rule target, filter
+  #   value, provider name) stay verbatim. Server-owned fields
+  #   (revision, base_digest, timestamps, state, unmanaged
+  #   layout) are not exported at all.
   #
   # * Import validation mirrors Application#validate_save_shape caps,
   #   so anything the save path would accept can be imported and
@@ -60,6 +68,15 @@ module OpenclashRulesStudio
       "fake_ip_filters" => MAX_FILTERS
     }.freeze
 
+    # The import side is transport-capped far below the draft
+    # caps above: the frontend refuses import files over 950_000
+    # bytes and the LuCI controller caps request bodies at 1 MiB.
+    # An export can therefore be far too large to re-import;
+    # export reports its pretty-printed size and flags that case
+    # instead of silently producing an unimportable file. Keep
+    # in step with MAX_IMPORT_BYTES in the frontend.
+    IMPORT_LIMIT_BYTES = 950_000
+
     # Same known-key sets Application#public_draft redacts around.
     KNOWN_RULE_KEYS = %w[id enabled type payload target options note].freeze
     KNOWN_FILTER_KEYS = %w[id value leading].freeze
@@ -72,11 +89,17 @@ module OpenclashRulesStudio
 
     # JSON-safe envelope:
     #   { "format" => FORMAT, "version" => 1,
+    #     "size_bytes" => Integer, "import_limit_bytes" => Integer,
+    #     "exceeds_import_limit" => true/false,
     #     "draft" => { "rules" => [...], "providers" => [...],
     #                  "fake_ip_filters" => [...] } }
-    # Raises ArgumentError (generic message, never echoing input)
-    # when the draft is not a Hash of Hash-entry collections within
-    # the caps. The input is not mutated.
+    # size_bytes is the pretty-printed envelope size (the form
+    # the frontend downloads); exceeds_import_limit warns that
+    # the file is over the import transport cap and could not be
+    # re-imported as-is. Raises ArgumentError (generic message,
+    # never echoing input) when the draft is not a Hash of
+    # Hash-entry collections within the caps. The input is not
+    # mutated.
     def export(draft)
       collections = extract_collections(draft)
       unless collections && collections_shape_valid?(collections) &&
@@ -84,21 +107,34 @@ module OpenclashRulesStudio
         raise ArgumentError, "draft is not exportable"
       end
 
-      {
+      envelope = {
         "format" => FORMAT,
         "version" => VERSION,
+        "size_bytes" => 0,
+        "import_limit_bytes" => IMPORT_LIMIT_BYTES,
+        "exceeds_import_limit" => false,
         "draft" => {
           "rules" => collections["rules"].map do |rule|
-            redact_entry(rule, KNOWN_RULE_KEYS)
+            redact_entry(rule, KNOWN_RULE_KEYS, %w[note options payload])
           end,
           "providers" => collections["providers"].map do |provider|
             redact_provider(provider)
           end,
           "fake_ip_filters" => collections["fake_ip_filters"].map do |filter|
-            redact_entry(filter, KNOWN_FILTER_KEYS)
+            redact_entry(filter, KNOWN_FILTER_KEYS, %w[leading])
           end
         }
       }
+      # size_bytes counts itself; iterate to a fixed point (only
+      # the digit count can move, so this converges immediately).
+      loop do
+        size = JSON.pretty_generate(envelope).bytesize
+        break if envelope["size_bytes"] == size
+
+        envelope["size_bytes"] = size
+        envelope["exceeds_import_limit"] = size > IMPORT_LIMIT_BYTES
+      end
+      envelope
     end
 
     # True when obj is an export envelope or a bare draft Hash whose
@@ -128,6 +164,11 @@ module OpenclashRulesStudio
       collections = extract_collections(draft, require_any: true)
       return nil unless collections
       return nil unless collections_shape_valid?(collections)
+      # Duplicate rule ids would make UI edit/delete/shadow
+      # addressing hit several rules at once; import rejects
+      # them (the save path rejects them too). Missing/empty ids
+      # are not duplicates of each other.
+      return nil if duplicate_rule_ids?(collections["rules"])
       return nil unless shape_within_caps?(obj, strict: true)
 
       result = {}
@@ -192,6 +233,18 @@ module OpenclashRulesStudio
         collections[key] = value
       end
       collections
+    end
+
+    def duplicate_rule_ids?(rules)
+      seen = {}
+      rules.any? do |rule|
+        id = fetch_key(rule, "id").to_s
+        next false if id.empty?
+
+        duplicate = seen.key?(id)
+        seen[id] = true
+        duplicate
+      end
     end
 
     def collections_shape_valid?(collections)
@@ -294,17 +347,59 @@ module OpenclashRulesStudio
       end
       result["extra"] = redact_value(result["extra"]) if result.key?("extra")
       result["_raw"] = redact_value(result["_raw"]) if result.key?("_raw")
+      # Free-text known fields: a secret pasted into path, proxy
+      # or an inline payload entry must not leave in the export.
+      %w[path proxy payload].each do |key|
+        result[key] = redact_export_text(result[key]) if result.key?(key)
+      end
       redact_unknown_keys(result, KNOWN_PROVIDER_KEYS)
       result
     end
 
-    def redact_entry(entry, known_keys)
+    def redact_entry(entry, known_keys, text_fields = [])
       result = {}
       entry.each do |key, value|
         result[key.to_s] = sanitize(value)
       end
+      text_fields.each do |key|
+        result[key] = redact_export_text(result[key]) if result.key?(key)
+      end
       redact_unknown_keys(result, known_keys)
       result
+    end
+
+    # Redactor.text over every string in a free-text field value
+    # (options/payload/leading are arrays, note/path/proxy are
+    # scalars; nested shapes from a hand-edited draft are walked
+    # too). Path-shaped values additionally mask the segment
+    # after a credential-named segment (".../token/<secret>/..."
+    # has no scheme for Redactor.text's URL pass to key on).
+    def redact_export_text(value)
+      case value
+      when String
+        redact_path_segments(Redactor.text(value))
+      when Array
+        value.map { |item| redact_export_text(item) }
+      when Hash
+        value.each_with_object({}) do |(key, item), result|
+          result[key] = redact_export_text(item)
+        end
+      else
+        value
+      end
+    end
+
+    def redact_path_segments(text)
+      return text unless text.include?("/")
+
+      segments = text.split("/", -1)
+      segments.each_with_index do |segment, index|
+        next if index.zero?
+        next unless Redactor.sensitive_key?(segments[index - 1])
+
+        segments[index] = PLACEHOLDER unless segment.empty?
+      end
+      segments.join("/")
     end
 
     def redact_unknown_keys(hash, known_keys)

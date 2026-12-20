@@ -30,7 +30,82 @@ module OpenclashRulesStudio
       }
     end
 
-    UCI_OPTION_KEYS = %w[dashboard_password cn_port config_path].freeze
+    UCI_OPTION_KEYS = %w[
+      dashboard_password cn_port config_path
+      mixed_port http_port socks_port
+    ].freeze
+
+    # Local Mihomo proxy candidates for outbound downloads (GitHub
+    # release assets may be unreachable direct while api.github.com
+    # is routed through the proxy, or vice versa). The port is
+    # DISCOVERED, never assumed: OpenClash UCI mixed_port/http_port/
+    # socks_port (main section only, same parser as cn_port), else
+    # the runtime config's mixed-port/port/socks-port. Mixed and
+    # HTTP ports speak HTTP proxy; the SOCKS port needs socks5h so
+    # DNS resolves at the proxy (fake-ip safe). Loopback only by
+    # construction -- callers build 127.0.0.1 URLs from the port.
+    # Returns [[scheme, port], ...] best first, possibly empty.
+    PROXY_UCI_KEYS = [
+      ["mixed_port", "http"],
+      ["http_port", "http"],
+      ["socks_port", "socks5h"]
+    ].freeze
+    PROXY_CONFIG_KEYS = [
+      ["mixed-port", "http"],
+      ["port", "http"],
+      ["socks-port", "socks5h"]
+    ].freeze
+
+    def proxy_candidates(uci_path: UCI_CONFIG_PATH, config_paths: [])
+      uci = uci_values(uci_path)
+      candidates = PROXY_UCI_KEYS.filter_map do |key, scheme|
+        port = valid_port(uci[key])
+        [scheme, port] if port
+      end
+      return candidates.uniq unless candidates.empty?
+
+      Array(config_paths).each do |path|
+        values = read_proxy_values(path)
+        candidates = PROXY_CONFIG_KEYS.filter_map do |key, scheme|
+          port = valid_port(values[key])
+          [scheme, port] if port
+        end
+        return candidates.uniq unless candidates.empty?
+      end
+      []
+    rescue StandardError
+      []
+    end
+
+    # 0/absent/non-numeric means "not listening" in both UCI and
+    # Mihomo config; anything outside 1..65535 is not a port.
+    def valid_port(value)
+      text = value.to_s.strip
+      return nil unless text.match?(/\A\d+\z/)
+
+      port = text.to_i
+      port.between?(1, 65_535) ? port : nil
+    end
+
+    def read_proxy_values(config_path)
+      return {} unless config_path && File.file?(config_path)
+
+      text = File.read(config_path)
+      begin
+        parsed = Runtime.safe_load(text)
+        if parsed.is_a?(Hash)
+          return PROXY_CONFIG_KEYS.to_h { |key, _scheme| [key, parsed[key]] }
+        end
+      rescue StandardError
+        nil
+      end
+      values = {}
+      text.each_line do |line|
+        match = line.chomp.match(/\A(mixed-port|socks-port|port):[ \t]*(.*?)[ \t]*\z/)
+        values[match[1]] = parse_scalar(match[2]) if match
+      end
+      values
+    end
 
     # Only the main `config openclash` section counts: other sections
     # in /etc/config/openclash (subscriptions, dns, ...) may carry

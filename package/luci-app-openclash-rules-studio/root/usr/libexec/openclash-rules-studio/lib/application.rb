@@ -115,25 +115,16 @@ module OpenclashRulesStudio
     # "unavailable" instead of failing, and start working automatically
     # if the repo ever becomes public.
     def check_update
-      # Path-string request: the trimmed-router Net::HTTP compat shim
-      # only accepts a path, not a URI object.
-      response = Net::HTTP.start(
-        "api.github.com", 443, use_ssl: true, open_timeout: 5, read_timeout: 8
-      ) do |http|
-        request = Net::HTTP::Get.new("/repos/#{REPOSITORY}/releases/latest")
-        request["Accept"] = "application/vnd.github+json"
-        request["User-Agent"] = "openclash-rules-studio/#{VERSION}"
-        http.request(request)
-      end
-      unless response.code.to_i == 200
+      code, body = fetch_latest_release_json
+      unless code == 200
         return {
           "status" => "unavailable",
           "current" => VERSION,
-          "message" => "GitHub returned #{response.code}; the repository may be private or the router offline"
+          "message" => "GitHub returned #{code}; the repository may be private or the router offline"
         }
       end
 
-      release = JSON.parse(response.body)
+      release = JSON.parse(body)
       tag = release["tag_name"].to_s
       {
         "status" => OpenclashRulesStudio.update_available?(tag) ? "update_available" : "up_to_date",
@@ -149,6 +140,54 @@ module OpenclashRulesStudio
         "current" => VERSION,
         "message" => "update check failed: #{error.class.name}: #{error.message}"
       }
+    end
+
+    # Direct first (api.github.com is usually routed fine); only a
+    # transport failure (no HTTP response at all) retries through
+    # the discovered local Mihomo proxy, mirroring SelfUpdater's
+    # download routes in reverse. Returns [http_code, body].
+    def fetch_latest_release_json
+      # Path-string request: the trimmed-router Net::HTTP compat shim
+      # only accepts a path, not a URI object.
+      response = Net::HTTP.start(
+        "api.github.com", 443, use_ssl: true, open_timeout: 5, read_timeout: 8
+      ) do |http|
+        request = Net::HTTP::Get.new("/repos/#{REPOSITORY}/releases/latest")
+        request["Accept"] = "application/vnd.github+json"
+        request["User-Agent"] = "openclash-rules-studio/#{VERSION}"
+        http.request(request)
+      end
+      return [response.code.to_i, response.body] unless response.code.to_i.zero?
+
+      proxy_latest_release_json || [0, ""]
+    rescue StandardError
+      proxy_latest_release_json || raise
+    end
+
+    def proxy_latest_release_json
+      scheme, port = ControllerConfig.proxy_candidates(
+        config_paths: @mihomo.config_paths
+      ).first
+      return nil unless scheme && port
+
+      result = Runtime.command_capture(
+        "curl", "--silent", "--show-error",
+        "--connect-timeout", "5", "--max-time", "10",
+        "--proxy", "#{scheme}://127.0.0.1:#{port}",
+        "--proto", "=https",
+        "--max-filesize", (1024 * 1024).to_s,
+        "--header", "Accept: application/vnd.github+json",
+        "--header", "User-Agent: openclash-rules-studio/#{VERSION}",
+        "--write-out", "\n%{http_code}",
+        "https://api.github.com/repos/#{REPOSITORY}/releases/latest",
+        timeout: 15
+      )
+      return nil unless result.status.success?
+
+      body, _sep, code = result.output.rpartition("\n")
+      code.to_i.zero? ? nil : [code.to_i, body]
+    rescue StandardError
+      nil
     end
 
     # One-click self-update. Takes no client input: SelfUpdater

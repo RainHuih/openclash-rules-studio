@@ -1,6 +1,7 @@
 require_relative "runtime"
 require_relative "version"
 require_relative "draft_store"
+require_relative "mihomo_client"
 
 module OpenclashRulesStudio
   # One-click self-update from this project's own GitHub releases.
@@ -36,14 +37,18 @@ module OpenclashRulesStudio
     # fetcher: ->(url, dest_path, max_bytes, stage) { [http_code, redirect_url] }
     # installer: ->(argv) { true/false }
     # package_manager: -> { ["apk", "/sbin/apk"] / ["opkg", path] / nil }
+    # proxy_candidates: -> { [[scheme, port], ...] } local Mihomo
+    # proxy endpoints (loopback only) tried before a direct download.
     # All injectable for tests; production defaults use curl + argv exec.
     def initialize(lock_path:, current_version: VERSION, fetcher: nil,
-                   installer: nil, package_manager: nil, command_runner: nil)
+                   installer: nil, package_manager: nil, command_runner: nil,
+                   proxy_candidates: nil)
       @lock_path = lock_path
       @current_version = current_version
       @fetcher = fetcher || method(:curl_fetch)
       @installer = installer || method(:run_installer)
       @package_manager = package_manager || method(:detect_package_manager)
+      @proxy_candidates = proxy_candidates || method(:discover_proxy_candidates)
       @command_runner = command_runner ||
                         ->(*args, timeout:) { Runtime.command_capture(*args, timeout: timeout) }
     end
@@ -320,8 +325,58 @@ module OpenclashRulesStudio
     # instead of a bare "download failed".
     RETRYABLE_CURL_EXITS = [6, 7, 28, 35, 47, 52, 56].freeze
 
+    # Route order: local Mihomo proxy first (github.com / asset
+    # hosts are often unreachable direct while the proxy rules
+    # route them fine), then direct. A proxy attempt that gets
+    # any HTTP response wins; a transport failure falls through
+    # to the next route. With no proxy configured this is exactly
+    # the old direct download.
     def curl_fetch(url, dest_path, max_bytes, stage = "download")
-      args = curl_args(url, dest_path, max_bytes, full: true)
+      proxies = validated_proxy_candidates
+      routes = proxies.first(2) + [nil]
+      last_error = nil
+      routes.each do |proxy|
+        begin
+          return curl_fetch_once(url, dest_path, max_bytes, stage, proxy)
+        rescue FetchError => error
+          raise if error.code == "size_limit"
+
+          last_error = error
+        end
+      end
+      # fetch_with_retry adds one transient retry only when no
+      # proxy was tried; proxy+direct already covered two routes,
+      # and stacking retries would blow the frontend timeout.
+      raise FetchError.new(
+        last_error.code, last_error.message,
+        retryable: proxies.empty? && last_error.retryable
+      )
+    end
+
+    def discover_proxy_candidates
+      ControllerConfig.proxy_candidates(
+        config_paths: MihomoClient.new.config_paths
+      )
+    rescue StandardError
+      []
+    end
+
+    # Only loopback proxy URLs built here from a validated port:
+    # a bogus discovery result must never turn into curl fetching
+    # through an attacker-chosen proxy.
+    def validated_proxy_candidates
+      Array(@proxy_candidates.call).filter_map do |scheme, port|
+        next unless %w[http socks5h].include?(scheme.to_s)
+
+        valid = ControllerConfig.valid_port(port)
+        [scheme.to_s, valid] if valid
+      end.uniq
+    rescue StandardError
+      []
+    end
+
+    def curl_fetch_once(url, dest_path, max_bytes, stage, proxy)
+      args = curl_args(url, dest_path, max_bytes, full: true, proxy: proxy)
       result = @command_runner.call("curl", *args, timeout: 40)
       if unsupported_option?(result)
         # Very old/minimal curl builds may lack --proto-redir or
@@ -329,7 +384,8 @@ module OpenclashRulesStudio
         # followed manually with per-hop validation (no -L), and
         # the URL is hardcoded GitHub https with sha256 check.
         result = @command_runner.call(
-          "curl", *curl_args(url, dest_path, max_bytes, full: false), timeout: 40
+          "curl", *curl_args(url, dest_path, max_bytes, full: false, proxy: proxy),
+          timeout: 40
         )
       end
       lines = result.output.lines.map(&:strip)
@@ -346,7 +402,8 @@ module OpenclashRulesStudio
         return [code, redirect_url] unless code.zero?
 
         detail = sanitize_curl_error(result.error)
-        message = "#{stage} download failed (curl exit #{exit_code || "?"})"
+        route = proxy ? " via local proxy #{proxy[0]}://127.0.0.1:#{proxy[1]}" : ""
+        message = "#{stage} download failed#{route} (curl exit #{exit_code || "?"})"
         message = "#{message}: #{detail}" unless detail.empty?
         raise FetchError.new(
           "download_failed", message,
@@ -359,15 +416,20 @@ module OpenclashRulesStudio
       raise FetchError.new("download_failed", "#{stage} download failed: curl not found")
     end
 
-    def curl_args(url, dest_path, max_bytes, full:)
+    def curl_args(url, dest_path, max_bytes, full:, proxy: nil)
       args = [
         "--silent",
         "--show-error",
         "--connect-timeout", "10",
-        "--max-time", "30"
+        "--max-time", proxy ? "20" : "30"
       ]
+      if proxy
+        args += ["--proxy", "#{proxy[0]}://127.0.0.1:#{proxy[1]}"]
+      elsif full
+        args += ["--noproxy", "*"]
+      end
       if full
-        args += ["--noproxy", "*", "--proto", "=https", "--proto-redir", "=https"]
+        args += ["--proto", "=https", "--proto-redir", "=https"]
       end
       args += ["--max-filesize", max_bytes.to_s]
       if url.start_with?("https://api.github.com/")

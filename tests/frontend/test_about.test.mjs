@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { openDialogWhenConnected, safeHttpsUrl, selfUpdateView, updateStatusText } from "../../package/luci-app-openclash-rules-studio/root/www/luci-static/resources/openclash-rules-studio/about.js";
+import { openDialogWhenConnected, safeHttpsUrl, selfUpdateView, shouldAutoCheckUpdate, updateBadgeVisible, updateStatusText } from "../../package/luci-app-openclash-rules-studio/root/www/luci-static/resources/openclash-rules-studio/about.js";
 
 test("update status text covers all states", () => {
   assert.equal(updateStatusText(null), "");
@@ -239,4 +239,19 @@ test("renderAboutWorkspace confirm dialog opens after append, Esc syncs state", 
   } finally {
     globalThis.document = previousDocument;
   }
+});
+
+test("auto-check runs once per session and badge tracks availability", () => {
+  assert.equal(shouldAutoCheckUpdate({}), true);
+  assert.equal(shouldAutoCheckUpdate({ autoChecked: true }), false);
+  assert.equal(shouldAutoCheckUpdate({ checking: true }), false);
+  assert.equal(
+    shouldAutoCheckUpdate({ update: { status: "up_to_date" } }), false);
+
+  const available = { update: { status: "update_available", latest: "0.1.1-r23" } };
+  assert.equal(updateBadgeVisible(available), true);
+  assert.equal(updateBadgeVisible({ ...available, updateResult: { ok: true } }), false);
+  assert.equal(updateBadgeVisible({ ...available, updateResult: { ok: false } }), true);
+  assert.equal(updateBadgeVisible({ update: { status: "up_to_date" } }), false);
+  assert.equal(updateBadgeVisible({}), false);
 });

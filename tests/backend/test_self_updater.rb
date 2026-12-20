@@ -50,14 +50,15 @@ class TestSelfUpdater < Minitest::Test
 
   def build(dir, fetcher: nil, installer: ->(_argv) { true },
             manager: ["apk", "/sbin/apk"], current: "0.1.1-r20",
-            command_runner: nil)
+            command_runner: nil, proxy_candidates: [])
     SelfUpdater.new(
       lock_path: File.join(dir, "self-update.lock"),
       current_version: current,
       fetcher: fetcher,
       installer: installer,
       package_manager: -> { manager },
-      command_runner: command_runner
+      command_runner: command_runner,
+      proxy_candidates: -> { proxy_candidates }
     )
   end
 
@@ -316,6 +317,70 @@ class TestSelfUpdater < Minitest::Test
         base.call(url, dest, max)
       end
       assert_equal true, build(dir, fetcher: fetcher).update["ok"]
+    end
+  end
+
+  def test_download_via_discovered_local_proxy_first
+    Dir.mktmpdir do |dir|
+      seen = []
+      base = fetcher_for(release("v0.1.1-r21"))
+      runner = lambda do |*args, timeout:|
+        seen << args
+        dest = args[args.index("--output") + 1]
+        base.call(args.last, dest, 0)
+        fake_result
+      end
+      result = build(
+        dir, command_runner: runner, proxy_candidates: [["http", 7893]]
+      ).update
+      assert_equal true, result["ok"]
+      assert(seen.all? { |args| args.include?("--proxy") })
+      assert(seen.all? { |args| args[args.index("--proxy") + 1] == "http://127.0.0.1:7893" })
+      refute(seen.any? { |args| args.include?("--noproxy") })
+    end
+  end
+
+  def test_proxy_failure_falls_back_to_direct
+    Dir.mktmpdir do |dir|
+      routes = []
+      base = fetcher_for(release("v0.1.1-r21"))
+      runner = lambda do |*args, timeout:|
+        if args.include?("--proxy")
+          routes << :proxy
+          next fake_result(output: "000\n", exitstatus: 7,
+                           error: "curl: (7) Failed to connect")
+        end
+        routes << :direct
+        dest = args[args.index("--output") + 1]
+        base.call(args.last, dest, 0)
+        fake_result
+      end
+      result = build(
+        dir, command_runner: runner, proxy_candidates: [["socks5h", 7891]]
+      ).update
+      assert_equal true, result["ok"]
+      assert_equal :proxy, routes.first
+      assert_includes routes, :direct
+    end
+  end
+
+  def test_invalid_proxy_candidates_ignored_direct_only
+    Dir.mktmpdir do |dir|
+      seen = []
+      base = fetcher_for(release("v0.1.1-r21"))
+      runner = lambda do |*args, timeout:|
+        seen << args
+        dest = args[args.index("--output") + 1]
+        base.call(args.last, dest, 0)
+        fake_result
+      end
+      result = build(
+        dir, command_runner: runner,
+        proxy_candidates: [["http", 0], ["evil", 7890], ["http", 70_000]]
+      ).update
+      assert_equal true, result["ok"]
+      refute(seen.any? { |args| args.include?("--proxy") })
+      assert(seen.all? { |args| args.include?("--noproxy") })
     end
   end
 end

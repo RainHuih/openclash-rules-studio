@@ -1,5 +1,5 @@
-import { request } from "./api.js?v=0.1.1-r22.1";
-import { createInitialState, draftNeedsSave, duplicateProviderName, hasUnsavedWork, isDraftEditAction, reduce } from "./state.js?v=0.1.1-r22.1";
+import { request } from "./api.js?v=0.1.1-r22.2";
+import { createInitialState, draftNeedsSave, duplicateProviderName, hasUnsavedWork, isDraftEditAction, reduce } from "./state.js?v=0.1.1-r22.2";
 import {
   MAX_IMPORT_BYTES,
   batchDeleteConfirmMessage,
@@ -11,7 +11,7 @@ import {
   ruleSignature,
   ruleTypeOptions,
   targetOptions
-} from "./rules.js?v=0.1.1-r22.1";
+} from "./rules.js?v=0.1.1-r22.2";
 import {
   buildRuleListPath,
   findRuleListConflict,
@@ -21,8 +21,8 @@ import {
   providerFormatOptions,
   providerTypeOptions,
   renderProvidersWorkspace
-} from "./providers.js?v=0.1.1-r22.1";
-import { renderFiltersWorkspace } from "./filters.js?v=0.1.1-r22.1";
+} from "./providers.js?v=0.1.1-r22.2";
+import { renderFiltersWorkspace } from "./filters.js?v=0.1.1-r22.2";
 import {
   createLibraryProvider,
   defaultLibraryDownloadProxy,
@@ -32,7 +32,7 @@ import {
   libraryVariants,
   renderLibraryWorkspace,
   suggestLibraryTarget
-} from "./library.js?v=0.1.1-r22.1";
+} from "./library.js?v=0.1.1-r22.2";
 import {
   applyRequestBody,
   canApply,
@@ -46,11 +46,11 @@ import {
   renderApplyReview,
   reviewState,
   syncReviewWithDraft
-} from "./review.js?v=0.1.1-r22.1";
-import { WORKSPACE_TABS, nextTabIndex, shouldLoadLibrary } from "./tabs.js?v=0.1.1-r22.1";
-import { renderAboutWorkspace } from "./about.js?v=0.1.1-r22.1";
-import { normalizeTestResult, renderTesterWorkspace } from "./tester.js?v=0.1.1-r22.1";
-import { backupDiffSummary, formatBackupTime, renderBackupsWorkspace } from "./backups.js?v=0.1.1-r22.1";
+} from "./review.js?v=0.1.1-r22.2";
+import { WORKSPACE_TABS, nextTabIndex, shouldLoadLibrary } from "./tabs.js?v=0.1.1-r22.2";
+import { renderAboutWorkspace, shouldAutoCheckUpdate, updateBadgeVisible } from "./about.js?v=0.1.1-r22.2";
+import { normalizeTestResult, renderTesterWorkspace } from "./tester.js?v=0.1.1-r22.2";
+import { backupDiffSummary, formatBackupTime, renderBackupsWorkspace } from "./backups.js?v=0.1.1-r22.2";
 
 const root = document.getElementById("rules-studio");
 const content = document.getElementById("rs-content");
@@ -130,7 +130,7 @@ let libraryRequestId = 0;
 // Validate/preview generation gate: a response computed from an
 // older draft must not overwrite newer review state.
 const reviewGate = createRequestGate();
-let aboutView = { info: null, update: null, checking: false, confirmingUpdate: false, updating: false, updateResult: null };
+let aboutView = { info: null, update: null, checking: false, autoChecked: false, confirmingUpdate: false, updating: false, updateResult: null };
 // Lazily loaded per-tab data. Rule stats / provider health failures
 // degrade to hidden badges/lines, never to an error notice.
 let ruleStatsView = { phase: "idle", stats: null };
@@ -301,6 +301,13 @@ function render() {
     const tabLabel = document.createElement("span");
     tabLabel.textContent = label;
     button.appendChild(tabLabel);
+    if (id === "about" && updateBadgeVisible(aboutView)) {
+      const badge = document.createElement("span");
+      badge.className = "rs-tab-badge";
+      badge.setAttribute("aria-hidden", "true");
+      button.appendChild(badge);
+      button.setAttribute("aria-label", `${label}, update available`);
+    }
     const active = state.activeTab === id;
     button.setAttribute("aria-selected", active ? "true" : "false");
     // Roving tabindex: only the active tab is in the tab order;
@@ -411,7 +418,10 @@ function selectTab(tab, focusTab = false) {
   }
   render();
   if (enteringLibrary) loadLibrary();
-  if (state.activeTab === "about" && !aboutView.info) loadAbout();
+  if (state.activeTab === "about") {
+    if (!aboutView.info) loadAbout();
+    if (shouldAutoCheckUpdate(aboutView)) runCheckUpdate({ auto: true });
+  }
   if (state.activeTab === "rules") loadRuleStats();
   if (state.activeTab === "providers") loadProviderHealth();
   if (state.activeTab === "backups") loadBackups();
@@ -665,24 +675,41 @@ function testerHandlers() {
   };
 }
 
+// Shared by the Check button and the once-per-session auto-check
+// on entering About. Auto-check failure is silent: no unavailable
+// message, the user can still check manually.
+async function runCheckUpdate({ auto = false } = {}) {
+  if (aboutView.checking) return;
+  aboutView = {
+    ...aboutView,
+    checking: true,
+    autoChecked: aboutView.autoChecked || auto,
+    update: null,
+    confirmingUpdate: false,
+    updateResult: auto ? aboutView.updateResult : null
+  };
+  render();
+  try {
+    const response = await request("check-update", {}, { base: apiBase, token });
+    const update = response.data;
+    aboutView = {
+      ...aboutView,
+      checking: false,
+      update: auto && update?.status === "unavailable" ? null : update
+    };
+  } catch (error) {
+    aboutView = {
+      ...aboutView,
+      checking: false,
+      update: auto ? null : { status: "unavailable", message: describeError(error) }
+    };
+  }
+  render();
+}
+
 function aboutHandlers() {
   return {
-    checkUpdate: async () => {
-      if (aboutView.checking) return;
-      aboutView = { ...aboutView, checking: true, update: null, confirmingUpdate: false, updateResult: null };
-      render();
-      try {
-        const response = await request("check-update", {}, { base: apiBase, token });
-        aboutView = { ...aboutView, checking: false, update: response.data };
-      } catch (error) {
-        aboutView = {
-          ...aboutView,
-          checking: false,
-          update: { status: "unavailable", message: describeError(error) }
-        };
-      }
-      render();
-    },
+    checkUpdate: () => runCheckUpdate(),
     requestUpdate: () => {
       if (aboutView.updating) return;
       aboutView = { ...aboutView, confirmingUpdate: true };

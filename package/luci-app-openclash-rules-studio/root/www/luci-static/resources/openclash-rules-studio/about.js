@@ -20,6 +20,19 @@ export function updateStatusText(result) {
   return result.message || "Update check unavailable";
 }
 
+// Auto-check once per session when About is first opened. A
+// manual check (update already known) or an in-flight check
+// suppresses it; failure is silent (see app.js runCheckUpdate).
+export function shouldAutoCheckUpdate(about) {
+  return !about.autoChecked && !about.checking && !about.update;
+}
+
+// Dot on the About tab while a newer release is waiting; cleared
+// once the update has been installed (reload pending).
+export function updateBadgeVisible(about) {
+  return about.update?.status === "update_available" && !about.updateResult?.ok;
+}
+
 // Pure view-state for the one-click update controls, kept DOM-free
 // so button visibility/labels are unit-testable.
 export function selfUpdateView(about) {

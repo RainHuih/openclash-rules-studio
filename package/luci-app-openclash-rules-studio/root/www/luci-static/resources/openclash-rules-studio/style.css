@@ -270,6 +270,10 @@ body[data-darkmode="false"] .rules-studio {
 }
 .rs-tabs button[aria-selected="true"] .rs-tab-icon { color: var(--rs-accent-strong); }
 .rs-tab-icon { width: 1.05rem; height: 1.05rem; flex: 0 0 auto; }
+.rs-tab-badge {
+  width: 0.5rem; height: 0.5rem; border-radius: 999px; flex: 0 0 auto;
+  background: var(--rs-accent-strong);
+}
 
 /* ---------- layout / toolbars / panels ---------- */
 .rs-workspace {

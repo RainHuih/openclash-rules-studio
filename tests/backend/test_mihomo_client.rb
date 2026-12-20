@@ -176,3 +176,49 @@ class UciMainSectionTest < Minitest::Test
     end
   end
 end
+
+class ProxyCandidatesTest < Minitest::Test
+  def test_discovers_uci_proxy_ports_main_section_only
+    Dir.mktmpdir do |tmpdir|
+      uci = File.join(tmpdir, "openclash")
+      File.write(uci, <<~UCI)
+        config other 'x'
+            option mixed_port '1111'
+
+        config openclash 'config'
+            option mixed_port '7893'
+            option http_port '7890'
+            option socks_port '7891'
+      UCI
+
+      candidates = OpenclashRulesStudio::ControllerConfig.proxy_candidates(uci_path: uci)
+      assert_equal [["http", 7893], ["http", 7890], ["socks5h", 7891]], candidates
+    end
+  end
+
+  def test_runtime_config_fallback_and_invalid_ports_skipped
+    Dir.mktmpdir do |tmpdir|
+      runtime = File.join(tmpdir, "clash.yaml")
+      File.write(runtime, <<~YAML)
+        mixed-port: 0
+        port: 17890
+        socks-port: 99999
+        rules:
+          - MATCH,DIRECT
+      YAML
+
+      candidates = OpenclashRulesStudio::ControllerConfig.proxy_candidates(
+        uci_path: File.join(tmpdir, "missing"), config_paths: [runtime]
+      )
+      assert_equal [["http", 17_890]], candidates
+    end
+  end
+
+  def test_no_proxy_configured_returns_empty
+    Dir.mktmpdir do |tmpdir|
+      uci = File.join(tmpdir, "openclash")
+      File.write(uci, "config openclash 'config'\n    option mixed_port 'abc'\n")
+      assert_equal [], OpenclashRulesStudio::ControllerConfig.proxy_candidates(uci_path: uci)
+    end
+  end
+end

@@ -428,6 +428,81 @@ export function hitBadgeText(count) {
   return count === 1 ? "1 current connection" : `${count} current connections`;
 }
 
+// Roving focus inside the Draft menu: arrows wrap, Home/End jump.
+export function nextMenuIndex(current, key, count) {
+  if (!count) return -1;
+  if (key === "Home") return 0;
+  if (key === "End") return count - 1;
+  if (key === "ArrowDown") return current < 0 ? 0 : (current + 1) % count;
+  if (key === "ArrowUp") return current < 0 ? count - 1 : (current - 1 + count) % count;
+  return current;
+}
+
+// Export/Import live in one "Draft" menu so the toolbar stays a
+// single row. Menu button pattern: aria-haspopup/expanded, Esc
+// closes and refocuses the button, arrows move between items,
+// Tab/outside click closes without stealing focus.
+function wireDraftMenu(toolbar, handlers) {
+  const wrap = toolbar.querySelector(".rs-draft-menu-wrap");
+  const button = toolbar.querySelector("#rs-draft-menu-button");
+  const menu = toolbar.querySelector("#rs-draft-menu");
+  const items = [...menu.querySelectorAll('[role="menuitem"]')];
+  const isOpen = () => !menu.hidden;
+  const close = (refocus = false) => {
+    if (!isOpen()) return;
+    menu.hidden = true;
+    button.setAttribute("aria-expanded", "false");
+    if (refocus) button.focus();
+  };
+  const open = (focusIndex = -1) => {
+    menu.hidden = false;
+    button.setAttribute("aria-expanded", "true");
+    if (focusIndex >= 0) items[focusIndex]?.focus();
+  };
+  button.addEventListener("click", () => (isOpen() ? close() : open()));
+  button.addEventListener("keydown", (event) => {
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      open(nextMenuIndex(-1, event.key, items.length));
+    } else if (event.key === "Escape" && isOpen()) {
+      event.preventDefault();
+      close(true);
+    }
+  });
+  menu.addEventListener("keydown", (event) => {
+    const current = items.indexOf(document.activeElement);
+    if (event.key === "Escape") {
+      event.preventDefault();
+      close(true);
+    } else if (event.key === "Tab") {
+      close();
+    } else if (["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) {
+      event.preventDefault();
+      items[nextMenuIndex(current, event.key, items.length)]?.focus();
+    }
+  });
+  wrap.addEventListener("focusout", (event) => {
+    if (!wrap.contains(event.relatedTarget)) close();
+  });
+  const onDocumentClick = (event) => {
+    if (!wrap.isConnected) {
+      document.removeEventListener("click", onDocumentClick);
+      return;
+    }
+    if (!wrap.contains(event.target)) close();
+  };
+  document.addEventListener("click", onDocumentClick);
+  toolbar.querySelector("#rs-export-draft").addEventListener("click", () => {
+    close(true);
+    handlers.exportDraft?.();
+  });
+  const importFile = toolbar.querySelector("#rs-import-file");
+  toolbar.querySelector("#rs-import-draft").addEventListener("click", () => {
+    close(true);
+    importFile.click();
+  });
+}
+
 export function renderRulesWorkspace(state, handlers) {
   const root = document.createElement("section");
   root.className = "rs-workspace rs-rules-workspace";
@@ -438,15 +513,20 @@ export function renderRulesWorkspace(state, handlers) {
   const selectMode = Boolean(state.selectMode);
   const selectedIds = new Set(state.selectedRuleIds || []);
   toolbar.innerHTML = `
-    <div>
+    <div class="rs-rule-toolbar-title">
       <h3 id="rs-rules-title">Rules</h3>
       <p class="rs-muted">${state.draft.rules.length} managed rules</p>
     </div>
     <div class="rs-actions rs-rule-toolbar-actions">
       <input id="rs-rule-search" class="rs-rule-search" type="search" placeholder="Search rules" aria-label="Search rules">
       <button id="rs-select-rules" class="cbi-button" type="button" aria-pressed="${selectMode}">${selectMode ? "Done" : "Select"}</button>
-      <button id="rs-export-draft" class="cbi-button" type="button" title="Provider URL credentials and secret fields are redacted; ordinary fields are exported as typed">Export draft</button>
-      <button id="rs-import-draft" class="cbi-button" type="button">Import draft</button>
+      <div class="rs-draft-menu-wrap">
+        <button id="rs-draft-menu-button" class="cbi-button" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="rs-draft-menu">Draft<svg class="rs-menu-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
+        <div id="rs-draft-menu" class="rs-draft-menu" role="menu" aria-label="Draft actions" hidden>
+          <button id="rs-export-draft" class="rs-draft-menu-item" type="button" role="menuitem" title="Provider URL credentials and secret fields are redacted; ordinary fields are exported as typed">Export draft</button>
+          <button id="rs-import-draft" class="rs-draft-menu-item" type="button" role="menuitem">Import draft</button>
+        </div>
+      </div>
       <input id="rs-import-file" type="file" accept="application/json,.json" hidden>
       <button id="rs-add-rule" class="cbi-button cbi-button-apply" type="button">Add rule</button>
     </div>
@@ -503,9 +583,8 @@ export function renderRulesWorkspace(state, handlers) {
 
   toolbar.querySelector("#rs-add-rule").addEventListener("click", handlers.add);
   toolbar.querySelector("#rs-select-rules").addEventListener("click", () => handlers.toggleSelectMode?.());
-  toolbar.querySelector("#rs-export-draft").addEventListener("click", () => handlers.exportDraft?.());
+  wireDraftMenu(toolbar, handlers);
   const importFile = toolbar.querySelector("#rs-import-file");
-  toolbar.querySelector("#rs-import-draft").addEventListener("click", () => importFile.click());
   importFile.addEventListener("change", () => {
     const file = importFile.files?.[0];
     importFile.value = "";

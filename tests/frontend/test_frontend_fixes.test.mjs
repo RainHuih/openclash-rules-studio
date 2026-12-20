@@ -10,6 +10,7 @@ import {
   exportNotice,
   exportSizeInfo,
   matchRuleStats,
+  nextMenuIndex,
   normalizeRuleStatsKey,
   ruleSignature,
   shadowBadgeFor
@@ -207,13 +208,13 @@ test("special rule ids never enter a selector; autosave failure surfaces", () =>
   assert.match(app, /Your edits are still unsaved/);
 });
 
-test("cache strings are r21.5 in app imports and main.htm", () => {
-  assert.doesNotMatch(app, /r21\.[123]/);
-  assert.match(app, /r21\.5/);
-  assert.doesNotMatch(mainHtm, /r21\.[123]/);
-  assert.equal((mainHtm.match(/r21\.5/g) || []).length, 2);
+test("cache strings are r21.6 in app imports and main.htm", () => {
+  assert.doesNotMatch(app, /r21\.[1-5]/);
+  assert.match(app, /r21\.6/);
+  assert.doesNotMatch(mainHtm, /r21\.[1-5]/);
+  assert.equal((mainHtm.match(/r21\.6/g) || []).length, 2);
   // Every cache-busting ?v= in every frontend module and the view
-  // is r21.5; no older leftover anywhere in the shipped frontend.
+  // is r21.6; no older leftover anywhere in the shipped frontend.
   const resources = new URL(
     "../../package/luci-app-openclash-rules-studio/root/www/luci-static/resources/openclash-rules-studio/",
     import.meta.url
@@ -222,15 +223,15 @@ test("cache strings are r21.5 in app imports and main.htm", () => {
   for (const name of readdirSync(resources)) {
     if (!name.endsWith(".js")) continue;
     const source = readFileSync(new URL(name, resources), "utf8");
-    assert.doesNotMatch(source, /r21\.[123]/, name);
+    assert.doesNotMatch(source, /r21\.[1-5]/, name);
     for (const match of source.matchAll(/\?v=([^"']+)/g)) {
       cacheStrings += 1;
-      assert.equal(match[1], "0.1.1-r21.5", `${name}: ${match[0]}`);
+      assert.equal(match[1], "0.1.1-r21.6", `${name}: ${match[0]}`);
     }
   }
   assert.ok(cacheStrings >= 14, `only ${cacheStrings} cache strings`);
   for (const match of mainHtm.matchAll(/\?v=([^"']+)/g)) {
-    assert.equal(match[1], "0.1.1-r21.5");
+    assert.equal(match[1], "0.1.1-r21.6");
   }
 });
 
@@ -394,4 +395,32 @@ test("stats key normalization mirrors backend rule_stats.rb", () => {
     draft.map((rule) => counts.get(rule.id)),
     [1, 2, 3, 4, 5]
   );
+});
+
+test("Draft menu keyboard navigation wraps and jumps", () => {
+  assert.equal(nextMenuIndex(-1, "ArrowDown", 2), 0);
+  assert.equal(nextMenuIndex(-1, "ArrowUp", 2), 1);
+  assert.equal(nextMenuIndex(1, "ArrowDown", 2), 0);
+  assert.equal(nextMenuIndex(0, "ArrowUp", 2), 1);
+  assert.equal(nextMenuIndex(1, "Home", 2), 0);
+  assert.equal(nextMenuIndex(0, "End", 2), 1);
+  assert.equal(nextMenuIndex(0, "ArrowDown", 0), -1);
+});
+
+test("Rules toolbar is one row with Export/Import in the Draft menu", () => {
+  // Menu button pattern with both actions as menuitems.
+  assert.match(rulesSource, /id="rs-draft-menu-button"[^>]*aria-haspopup="menu"[^>]*aria-expanded="false"[^>]*aria-controls="rs-draft-menu"/);
+  assert.match(rulesSource, /id="rs-draft-menu" class="rs-draft-menu" role="menu"[^>]*hidden/);
+  assert.match(rulesSource, /id="rs-export-draft" class="rs-draft-menu-item"[^>]*role="menuitem"/);
+  assert.match(rulesSource, /id="rs-import-draft" class="rs-draft-menu-item"[^>]*role="menuitem"/);
+  // Esc closes + refocuses; outside click and focusout close.
+  assert.match(rulesSource, /event\.key === "Escape"[\s\S]*?close\(true\)/);
+  assert.match(rulesSource, /document\.addEventListener\("click", onDocumentClick\)/);
+  assert.match(rulesSource, /addEventListener\("focusout"/);
+  const style = read(
+    "../../package/luci-app-openclash-rules-studio/root/www/luci-static/resources/openclash-rules-studio/style.css"
+  );
+  assert.match(style, /\.rs-rule-toolbar \{[^}]*flex-wrap: nowrap/);
+  assert.match(style, /\.rs-rule-search \{[^}]*flex: 1 1 12rem/);
+  assert.match(style, /\.rs-draft-menu \{[^}]*position: absolute/);
 });

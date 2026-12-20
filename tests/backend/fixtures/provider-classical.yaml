@@ -1,0 +1,5 @@
+payload:
+  - DOMAIN,example.com
+  - DOMAIN-SUFFIX,example.org
+  - IP-CIDR,192.0.2.0/24,no-resolve
+  - DOMAIN-KEYWORD,fixture

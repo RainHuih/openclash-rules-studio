@@ -1,0 +1,21 @@
+# Rules Studio fixture
+unknown-top-level: keep-me
+rule-providers:
+  LinkedIn:
+    type: http
+    behavior: classical
+    url: "https://example.com/LinkedIn.yaml"
+    path: ./rule_provider/LinkedIn.yaml
+    interval: 86400
+    format: yaml
+    proxy: DIRECT
+    custom-field: preserve-this
+## provider comment
+rules:
+    - RULE-SET,LinkedIn,🌐 社交媒体
+    - RULE-SET,AppleFlow-AI-All,🇺🇸 美国节点
+    - DOMAIN-SUFFIX,guzzoni.apple.com,DIRECT
+## commented example
+##- DOMAIN,old.example.com,DIRECT
+after-rules:
+  keep: yes

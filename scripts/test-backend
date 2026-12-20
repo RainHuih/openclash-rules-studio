@@ -1,0 +1,26 @@
+#!/bin/sh
+set -eu
+
+filter='.'
+if [ "${1:-}" = "--filter" ] && [ -n "${2:-}" ]; then
+  filter="$2"
+fi
+case "$filter" in
+  /*/)
+    filter=${filter#/}
+    filter=${filter%/}
+    ;;
+esac
+
+status=0
+for test_file in tests/backend/test_*.rb; do
+  [ -f "$test_file" ] || continue
+  case "$test_file" in
+    *test_helper.rb) continue ;;
+  esac
+  if printf '%s\n' "$test_file" | grep -Eq "$filter"; then
+    ruby "$test_file" || status=$?
+  fi
+done
+
+exit "$status"

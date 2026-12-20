@@ -1,0 +1,275 @@
+require_relative "runtime"
+
+module OpenclashRulesStudio
+  # Single source of truth for the Mihomo external-controller endpoint and
+  # secret, read from the generated config.yaml. Wildcard binds are
+  # reached via loopback. No configured endpoint means no controller:
+  # never guess 127.0.0.1:9090, or the dashboard secret would be sent
+  # to whatever unrelated process happens to listen there.
+  module ControllerConfig
+
+    module_function
+
+    UCI_CONFIG_PATH = "/etc/config/openclash"
+
+    def load(config_path)
+      values = read_values(config_path)
+      uci = uci_values
+      # OpenClash injects the dashboard password and controller port
+      # from UCI at runtime; the on-disk config often has no secret:
+      # line at all, which left every controller call at 401.
+      secret = values["secret"].to_s
+      secret = uci["dashboard_password"].to_s if secret.empty?
+      endpoint = values["external-controller"]
+      if endpoint.to_s.strip.empty? && uci["cn_port"].to_s.match?(/\A\d+\z/)
+        endpoint = "127.0.0.1:#{uci["cn_port"]}"
+      end
+      {
+        "url" => controller_url(endpoint),
+        "token" => controller_url(endpoint) ? secret : ""
+      }
+    end
+
+    UCI_OPTION_KEYS = %w[dashboard_password cn_port config_path].freeze
+
+    # Only the main `config openclash` section counts: other sections
+    # in /etc/config/openclash (subscriptions, dns, ...) may carry
+    # same-named options, and taking the last value in the file
+    # could pick a wrong secret/port/config path. Values may be
+    # single-quoted, double-quoted, or unquoted.
+    def uci_values(path = UCI_CONFIG_PATH)
+      return {} unless File.file?(path)
+
+      values = {}
+      in_main = false
+      seen_main = false
+      File.read(path).each_line do |line|
+        if (section = line.match(/\A\s*config\s+('[^']*'|"[^"]*"|\S+)/))
+          type = section[1].sub(/\A['"]/, "").sub(/['"]\z/, "")
+          in_main = type == "openclash" && !seen_main
+          seen_main = true if in_main
+          next
+        end
+        next unless in_main
+
+        match = line.match(/\A\s*option\s+(\S+)\s+(.*?)\s*\z/)
+        next unless match && UCI_OPTION_KEYS.include?(match[1])
+
+        value = parse_uci_value(match[2])
+        values[match[1]] = value unless value.nil?
+      end
+      values
+    rescue StandardError
+      {}
+    end
+
+    def parse_uci_value(raw)
+      text = raw.to_s.strip
+      if text.start_with?("'")
+        match = text.match(/\A'((?:[^']|'\\'')*)'/)
+        return match && match[1].gsub("'\\''", "'")
+      end
+      if text.start_with?('"')
+        match = text.match(/\A"((?:[^"\\]|\\.)*)"/)
+        return match && match[1].gsub(/\\(.)/, '\\1')
+      end
+      # Unquoted: one token; a trailing " # comment" is not part of it.
+      match = text.match(/\A(\S+)/)
+      match && match[1]
+    end
+
+    def read_values(config_path)
+      return {} unless config_path && File.file?(config_path)
+
+      text = File.read(config_path)
+      begin
+        parsed = Runtime.safe_load(text)
+        if parsed.is_a?(Hash)
+          return {
+            "external-controller" => parsed["external-controller"],
+            "secret" => parsed["secret"]
+          }
+        end
+      rescue StandardError
+        nil
+      end
+      # Fallback for configs the YAML parser rejects: top-level scalar keys
+      # only, honouring quotes and trailing comments.
+      values = {}
+      text.each_line do |line|
+        match = line.chomp.match(/\A(external-controller|secret):[ \t]*(.*?)[ \t]*\z/)
+        next unless match
+
+        values[match[1]] = parse_scalar(match[2])
+      end
+      values
+    end
+
+    def parse_scalar(raw)
+      value = raw.to_s.strip
+      if value.start_with?('"') && value.length >= 2
+        closing = value.index('"', 1)
+        return value[1...closing] if closing
+      end
+      if value.start_with?("'") && value.length >= 2
+        closing = value.index("'", 1)
+        return value[1...closing].gsub("''", "'") if closing
+      end
+      value.sub(/[ \t]+#.*\z/, "").strip
+    end
+
+    def controller_url(value)
+      raw = value.to_s.strip
+      return nil if raw.empty?
+
+      host = nil
+      port = nil
+      if raw.start_with?("[")
+        match = raw.match(/\A\[([^\]]+)\]:(\d+)\z/)
+        return nil unless match
+
+        host = match[1]
+        port = match[2].to_i
+      else
+        match = raw.match(/\A([^:]*):(\d+)\z/)
+        return nil unless match
+
+        host = match[1]
+        port = match[2].to_i
+      end
+      return nil unless port.between?(1, 65_535)
+      # The controller secret (config secret or UCI dashboard
+      # password) must never be sent to a non-loopback endpoint over
+      # plain HTTP. A remote/userinfo external-controller disables
+      # controller access instead of leaking the credential.
+      return nil if host.include?("@")
+
+      normalized = host.downcase
+      loopback = normalized.empty? || normalized == "0.0.0.0" ||
+                 normalized == "::" || normalized == "::1" ||
+                 normalized == "localhost" || loopback_ipv4?(normalized)
+      return nil unless loopback
+
+      "http://127.0.0.1:#{port}"
+    end
+
+    # 127.0.0.0/8 with every octet in range: "127.999.999.999" must
+    # not be normalised onto loopback with the secret attached.
+    def loopback_ipv4?(host)
+      octets = host.split(".", -1)
+      octets.length == 4 && octets.first == "127" &&
+        octets.all? { |octet| octet.match?(/\A\d{1,3}\z/) && octet.to_i <= 255 }
+    end
+  end
+
+  class MihomoClient
+    GROUP_TYPES = %w[Selector URLTest Fallback LoadBalance Relay Smart].freeze
+
+    UCI_CONFIG_PATH = "/etc/config/openclash"
+
+    def initialize(config_path = "/etc/openclash/config.yaml", controller_url = nil,
+                   uci_path: UCI_CONFIG_PATH)
+      @config_path = config_path
+      @controller_url = controller_url
+      @uci_path = uci_path
+    end
+
+    # Candidate runtime configs: the file OpenClash is configured to run
+    # (UCI config_path) first, then the generated config.yaml. On many
+    # installs config.yaml does not exist or holds no proxy-groups, which
+    # left target selects with only DIRECT/REJECT.
+    def config_paths
+      paths = []
+      configured = ControllerConfig.uci_values(@uci_path)["config_path"]
+      paths << configured if configured && !configured.empty?
+      paths << @config_path if @config_path
+      paths.uniq.select { |path| File.file?(path) }
+    rescue StandardError
+      @config_path && File.file?(@config_path) ? [@config_path] : []
+    end
+
+    def groups
+      groups_result.first
+    end
+
+    # [groups, known] -- known is false only when neither the controller
+    # nor the config file yields groups, so callers do not mistake "no
+    # answer" for "no groups exist". The controller is authoritative for
+    # now/alive; config proxy-groups fill in whenever the controller is
+    # unreachable (disabled, unix socket, wrong secret) or incomplete, so
+    # target selects always offer the policies the config defines.
+    def groups_result
+      controller_groups = controller_groups()
+      merged = (controller_groups || []).dup
+      seen = merged.map { |group| group["name"] }.to_h { |name| [name, true] }
+      config_groups.each do |group|
+        next if seen[group["name"]]
+
+        seen[group["name"]] = true
+        merged << group
+      end
+      [merged, !merged.empty? || !controller_groups.nil?]
+    end
+
+    def controller_groups
+      response = request(Net::HTTP::Get.new("/proxies"))
+      return nil unless response && response.code.to_i == 200
+
+      proxies = JSON.parse(response.body).fetch("proxies", {})
+      proxies.values.select do |proxy|
+        GROUP_TYPES.include?(proxy["type"].to_s)
+      end.map do |proxy|
+        {
+          "name" => proxy["name"],
+          "type" => proxy["type"],
+          "now" => proxy["now"],
+          "alive" => proxy["alive"]
+        }
+      end
+    rescue StandardError
+      nil
+    end
+
+    # proxy-groups from the runtime config: [{name, type}].
+    def config_groups
+      config_paths.each do |path|
+        parsed = begin
+          Runtime.safe_load(File.read(path))
+        rescue StandardError
+          nil
+        end
+        groups = parsed.is_a?(Hash) ? parsed["proxy-groups"] : nil
+        next unless groups.is_a?(Array) && !groups.empty?
+
+        return groups.filter_map do |group|
+          next unless group.is_a?(Hash) && group["name"].is_a?(String) && !group["name"].empty?
+
+          { "name" => group["name"], "type" => group["type"].to_s }
+        end
+      end
+      []
+    end
+
+    private
+
+    def request(request)
+      # Primary config only: falling through to a secondary config
+      # could send the UCI dashboard password to an endpoint the
+      # primary config deliberately disabled.
+      config = ControllerConfig.load(config_paths.first || @config_path)
+      token = config["token"].to_s
+      request["Authorization"] = "Bearer #{token}" unless token.empty?
+      url = @controller_url || config["url"]
+      return nil unless url
+
+      base = URI.parse(url)
+      Net::HTTP.start(
+        base.host,
+        base.port,
+        use_ssl: base.scheme == "https",
+        open_timeout: 2,
+        read_timeout: 3
+      ) { |http| http.request(request) }
+    end
+  end
+end

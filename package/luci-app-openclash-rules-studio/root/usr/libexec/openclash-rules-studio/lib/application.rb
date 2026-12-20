@@ -1,0 +1,987 @@
+require_relative "runtime"
+require_relative "apply_manager"
+require_relative "candidate_builder"
+require_relative "diff_builder"
+require_relative "draft_store"
+require_relative "file_editor"
+require_relative "library_catalog"
+require_relative "mihomo_client"
+require_relative "provider_tester"
+require_relative "rule_tester"
+require_relative "redactor"
+require_relative "validator"
+require_relative "version"
+
+module OpenclashRulesStudio
+  class Application
+    RULES_PATH = "/etc/openclash/custom/openclash_custom_rules.list"
+    FILTERS_PATH = "/etc/openclash/custom/openclash_custom_fake_filter.list"
+    STATE_DIR = "/etc/openclash/rules-studio"
+    BACKUP_DIR = "/etc/openclash/backup"
+    STATUS_PATH = File.join(STATE_DIR, "apply-status.json")
+    LOCK_PATH = File.join(STATE_DIR, "apply.lock")
+    CORE_PATH = "/etc/openclash/core/clash_meta"
+    INIT_PATH = "/etc/init.d/openclash"
+    CORE_SAFE_PATHS = "/usr/share/openclash/ui:/etc/ssl"
+    RUNTIME_CONFIG_PATH = "/etc/openclash/config.yaml"
+    CANDIDATE_DIR = File.join(STATE_DIR, "candidates")
+    LIBRARY_CACHE_PATH = File.join(STATE_DIR, "library-catalog.json")
+
+    # Save-shape caps: the draft is stored as JSON and echoed in
+    # state, so bound its collections, total nodes/string bytes,
+    # and nesting (JSON generation refuses depth past 100; the
+    # state wrapper adds levels of its own) before anything is
+    # copied, restored or written.
+    MAX_DRAFT_RULES = 100_000
+    MAX_DRAFT_PROVIDERS = 10_000
+    MAX_DRAFT_FILTERS = 100_000
+    MAX_DRAFT_NODES = 2_000_000
+    MAX_DRAFT_STRING_BYTES = 16 * 1024 * 1024
+    MAX_DRAFT_DEPTH = 90
+
+    def initialize
+      @editor = FileEditor.new(RULES_PATH, FILTERS_PATH)
+      @draft_store = DraftStore.new(STATE_DIR)
+      @validator = Validator.new
+      @provider_tester = ProviderTester.new
+      @diff_builder = DiffBuilder.new
+      @library_catalog = LibraryCatalog.new(cache_path: LIBRARY_CACHE_PATH)
+      @mihomo = MihomoClient.new
+    end
+
+    def state
+      snapshot = @editor.load
+      draft = @draft_store.read
+      data = draft || snapshot.to_draft
+      {
+        "digest" => snapshot.digest,
+        "has_draft" => !draft.nil?,
+        "draft" => public_draft(data),
+        "groups" => @mihomo.groups
+      }
+    end
+
+    def about
+      groups, known = @mihomo.groups_result
+      {
+        "version" => VERSION,
+        "repository" => REPOSITORY,
+        "ruby_version" => RUBY_VERSION,
+        "controller_reachable" => known,
+        "policy_groups" => groups.length,
+        "core_present" => File.executable?(CORE_PATH),
+        "paths" => {
+          "rules" => RULES_PATH,
+          "fake_ip_filters" => FILTERS_PATH,
+          "runtime_config" => runtime_config_path,
+          "state_dir" => STATE_DIR,
+          "backup_dir" => BACKUP_DIR
+        }
+      }
+    end
+
+    # Latest GitHub release for this repository. The repo is private, so
+    # an unauthenticated check normally returns 404; report that as
+    # "unavailable" instead of failing, and start working automatically
+    # if the repo ever becomes public.
+    def check_update
+      # Path-string request: the trimmed-router Net::HTTP compat shim
+      # only accepts a path, not a URI object.
+      response = Net::HTTP.start(
+        "api.github.com", 443, use_ssl: true, open_timeout: 5, read_timeout: 8
+      ) do |http|
+        request = Net::HTTP::Get.new("/repos/#{REPOSITORY}/releases/latest")
+        request["Accept"] = "application/vnd.github+json"
+        request["User-Agent"] = "openclash-rules-studio/#{VERSION}"
+        http.request(request)
+      end
+      unless response.code.to_i == 200
+        return {
+          "status" => "unavailable",
+          "current" => VERSION,
+          "message" => "GitHub returned #{response.code}; the repository may be private or the router offline"
+        }
+      end
+
+      release = JSON.parse(response.body)
+      tag = release["tag_name"].to_s
+      {
+        "status" => OpenclashRulesStudio.update_available?(tag) ? "update_available" : "up_to_date",
+        "current" => VERSION,
+        "latest" => tag.sub(/\Av/, ""),
+        "release_url" => release["html_url"],
+        "published_at" => release["published_at"],
+        "assets" => Array(release["assets"]).map { |asset| asset["name"] }
+      }
+    rescue StandardError => error
+      {
+        "status" => "unavailable",
+        "current" => VERSION,
+        "message" => "update check failed: #{error.class.name}: #{error.message}"
+      }
+    end
+
+    def save_draft(payload)
+      validate_save_shape(payload)
+      # Under the apply lock (shared with apply): a save that raced
+      # apply prepare is either refused while the apply runs or
+      # completes before it, in which case apply_locked re-checks
+      # the draft revision and aborts instead of writing the old
+      # previewed draft. (Check-then-save unlocked bypassed the
+      # preview revision.)
+      manager.with_draft_edit_lock { save_draft_locked(payload) }
+    end
+
+    def save_draft_locked(payload)
+      snapshot = @editor.load
+      # The client must state which file digest it edited; if the files
+      # changed underneath it, refuse instead of silently rebasing the
+      # draft over the external edit.
+      client_digest = payload["base_digest"].to_s
+      if client_digest.empty? || client_digest != snapshot.digest
+        raise Conflict.new("stale_draft", "source files changed after the draft was loaded")
+      end
+      existing = @draft_store.read
+      if existing && existing["base_digest"].to_s != snapshot.digest
+        raise Conflict.new("stale_draft", "source files changed after the draft was created")
+      end
+
+      incoming = payload.fetch("draft")
+      heal_empty_mappings(incoming)
+      # Secrets may live in the live file or in the existing draft (a newly
+      # added provider); the draft copy is newer and wins.
+      sources = snapshot.providers + Array(existing && existing["providers"])
+      restored = restore_provider_secrets(incoming, sources)
+      # Unmanaged layout is server-owned: never trust the client's copy.
+      restored["unmanaged"] = JSON.parse(JSON.generate(snapshot.unmanaged))
+      saved = @draft_store.save(
+        restored,
+        snapshot.digest,
+        payload["revision"]
+      )
+      public_draft(saved)
+    end
+
+    # Drafts saved through the old Lua JSON round-trip carry provider
+    # extra as [] instead of {}; heal on save so they validate again.
+    def heal_empty_mappings(draft)
+      Array(draft["providers"]).each do |provider|
+        next unless provider.is_a?(Hash)
+
+        provider["extra"] = {} if provider["extra"] == []
+      end
+    end
+
+    # Shape/size gate for save-draft, run before any file access or
+    # JSON copying: a non-object draft, non-array collections,
+    # non-object entries, non-finite numbers (JSON 1e999 parses to
+    # Infinity, which JSON generation then refuses), or nesting
+    # past the JSON limit used to surface as an opaque core_failed
+    # crash -- or worse, a stored draft the state page could not
+    # serialise. All of those are structured conflicts now.
+    def validate_save_shape(payload)
+      unless payload.is_a?(Hash) && payload["draft"].is_a?(Hash)
+        raise Conflict.new("invalid_draft_shape", "draft must be an object")
+      end
+
+      draft = payload["draft"]
+      {
+        "rules" => MAX_DRAFT_RULES,
+        "providers" => MAX_DRAFT_PROVIDERS,
+        "fake_ip_filters" => MAX_DRAFT_FILTERS
+      }.each do |key, cap|
+        next unless draft.key?(key)
+
+        entries = draft[key]
+        unless entries.is_a?(Array) &&
+               entries.all? { |entry| entry.is_a?(Hash) }
+          raise Conflict.new(
+            "invalid_draft_shape", "draft #{key} must be an array of objects"
+          )
+        end
+        if entries.length > cap
+          raise Conflict.new("draft_too_large", "draft #{key} exceeds the size limit")
+        end
+      end
+      Array(draft["providers"]).each do |provider|
+        if provider.key?("extra") && !provider["extra"].nil? &&
+           !provider["extra"].is_a?(Hash) && provider["extra"] != []
+          raise Conflict.new(
+            "invalid_draft_shape", "provider extra must be an object"
+          )
+        end
+        if provider.key?("payload") && !provider["payload"].nil? &&
+           !provider["payload"].is_a?(Array)
+          raise Conflict.new(
+            "invalid_draft_shape", "provider payload must be an array"
+          )
+        end
+      end
+      scan_draft_value(draft)
+    end
+
+    # Iterative whole-draft scan: depth, node count, string bytes,
+    # non-finite numbers. Iterative so the scan itself survives the
+    # nesting it rejects.
+    def scan_draft_value(draft)
+      nodes = 0
+      string_bytes = 0
+      stack = [[draft, 1]]
+      until stack.empty?
+        value, depth = stack.pop
+        nodes += 1
+        if nodes > MAX_DRAFT_NODES
+          raise Conflict.new("draft_too_large", "draft exceeds the size limit")
+        end
+        if depth > MAX_DRAFT_DEPTH
+          raise Conflict.new("invalid_draft_shape", "draft nesting is too deep")
+        end
+
+        case value
+        when Hash
+          value.each do |key, item|
+            string_bytes += key.to_s.bytesize
+            stack << [item, depth + 1]
+          end
+        when Array
+          value.each { |item| stack << [item, depth + 1] }
+        when String
+          string_bytes += value.bytesize
+        when Float
+          unless value.finite?
+            raise Conflict.new(
+              "invalid_draft_shape", "draft contains a non-finite number"
+            )
+          end
+        end
+        if string_bytes > MAX_DRAFT_STRING_BYTES
+          raise Conflict.new("draft_too_large", "draft exceeds the size limit")
+        end
+      end
+    end
+
+    # Replace non-finite floats with their YAML spelling so JSON
+    # copying/generation of a draft can never raise on them (a
+    # stored draft written before the save gate, or a provider
+    # object carrying JSON 1e999). Depth is bounded by the JSON
+    # parser / save gate / editor caps on every path that reaches
+    # here, so plain recursion is safe.
+    def sanitize_json_value(value)
+      case value
+      when Hash
+        value.each_with_object({}) do |(key, item), result|
+          result[key] = sanitize_json_value(item)
+        end
+      when Array
+        value.map { |item| sanitize_json_value(item) }
+      when Float
+        if value.finite?
+          value
+        elsif value.nan?
+          ".nan"
+        else
+          value.positive? ? ".inf" : "-.inf"
+        end
+      else
+        value
+      end
+    end
+
+    def discard_draft(payload)
+      manager.with_draft_edit_lock do
+        unless payload.key?("revision")
+          raise Conflict.new("draft_revision", "draft revision is required")
+        end
+
+        @draft_store.discard(payload["revision"])
+        { "discarded" => true }
+      end
+    end
+
+    def validate(_payload)
+      draft = require_draft
+      groups, known = @mihomo.groups_result
+      findings = @validator.validate(
+        draft,
+        groups.map { |group| group["name"] },
+        groups_known: known
+      )
+      {
+        "findings" => findings,
+        "valid" => findings.none? { |finding| finding["level"] == "error" }
+      }
+    end
+
+    def preview(_payload)
+      draft = require_draft
+      @draft_store.check_base(@editor.load.digest)
+      # Before is the live file verbatim, not a re-render: the live file
+      # may contain entries the draft just removed precisely because
+      # they are invalid (e.g. a fake-ip filter with a space), and
+      # re-rendering it would raise instead of showing the diff.
+      snapshot = @editor.load
+      before = if snapshot.respond_to?(:rules_text) && snapshot.rules_text
+                 {
+                   "rules_text" => snapshot.rules_text,
+                   "filters_text" => snapshot.filters_text
+                 }
+               else
+                 @editor.render(snapshot.to_draft)
+               end
+      after = @editor.render(draft)
+      {
+        # The revision this preview was produced from. Apply must send
+        # it back as preview_revision; if the saved draft has moved on
+        # (another tab saved), apply is rejected instead of writing
+        # content nobody previewed.
+        "revision" => draft["revision"],
+        "preview_revision" => draft["revision"],
+        "diff" => @diff_builder.build(before, after),
+        "candidate" => {
+          "rules_text" => Redactor.text(after["rules_text"].to_s),
+          "filters_text" => Redactor.text(after["filters_text"].to_s)
+        }
+      }
+    end
+
+    def test_provider(payload)
+      unless payload.is_a?(Hash) && payload["provider"].is_a?(Hash)
+        raise Conflict.new("invalid_provider_shape", "provider must be an object")
+      end
+
+      existing = begin
+        @draft_store.read || @editor.load.to_draft
+      rescue StandardError
+        @editor.load.to_draft
+      end
+      provider = restore_provider_secrets(
+        { "providers" => [payload.fetch("provider")] },
+        existing.fetch("providers", [])
+      ).fetch("providers").first
+      @provider_tester.test(provider)
+    end
+
+    # Rule hit test against the saved draft when one exists (the UI
+    # saves first, like validate), otherwise the live rules file.
+    def test_rule(payload)
+      unless payload.is_a?(Hash)
+        raise Conflict.new("invalid_test_input", "enter a domain or IP address")
+      end
+
+      input = payload["input"] || payload["query"]
+      # Validate before touching files so garbage input gets a
+      # readable error even if the rules file is missing/broken.
+      RuleTester.new([]).test(input)
+      draft = @draft_store.read
+      if draft
+        heal_empty_mappings(draft)
+        rules_text = @editor.render(draft)["rules_text"]
+        providers = draft["providers"] || []
+        source = "draft"
+      else
+        snapshot = @editor.load
+        rules_text = snapshot.rules_text
+        providers = snapshot.providers || []
+        source = "live"
+      end
+      RuleTester.from_text(rules_text, providers: providers)
+                .test(input).merge("source" => source)
+    rescue RuleTester::InvalidInput => error
+      raise Conflict.new("invalid_test_input", error.message)
+    end
+
+    def library(_payload)
+      @library_catalog.fetch
+    end
+
+    def apply(payload)
+      candidate = prepare_apply_candidate(payload)
+      manager.apply(candidate)
+    rescue Conflict => error
+      # Async apply discards stdout; persist the reason for apply-status.
+      manager.record_failure(error.code, error.message)
+      raise
+    rescue StandardError => error
+      manager.record_failure("apply_failed", Redactor.text("#{error.class.name}: #{error.message}"))
+      raise
+    end
+
+    # Async entry used by the LuCI controller: all pre-checks and the lock
+    # acquisition happen synchronously in this process, so stale drafts,
+    # validation errors and lock contention are reported to the caller
+    # immediately instead of vanishing into a background shell. Only the
+    # long-running apply itself is forked; the child inherits the held
+    # flock fd and publishes progress through the status file.
+    def apply_async(payload)
+      candidate = prepare_apply_candidate(payload)
+      mgr = manager
+      begin
+        acquired = mgr.acquire_lock
+      rescue ApplyManager::ApplyFailure => error
+        raise Conflict.new(error.code, error.message)
+      end
+      unless acquired
+        raise Conflict.new("apply_locked", "another apply operation is running")
+      end
+
+      begin
+        mgr.send(:update_status, "applying")
+        token = mgr.lock_token
+        pid = fork_apply_child(mgr, candidate)
+        if pid
+          # Parent closes its fd copy without unlocking; the child holds
+          # the same open file description, so the flock stays held.
+          mgr.release_lock(unlock: false)
+          Process.detach(pid)
+          { "state" => "applying", "token" => token }
+        else
+          # No fork available: run synchronously with the lock held.
+          begin
+            mgr.apply_locked(candidate)
+          ensure
+            mgr.release_lock
+          end
+        end
+      rescue Conflict
+        mgr.release_lock if mgr.lock_held?
+        raise
+      rescue StandardError
+        mgr.release_lock if mgr.lock_held?
+        raise
+      end
+    rescue Conflict => error
+      # apply_locked belongs to the running apply; do not touch its status.
+      manager.record_failure(error.code, error.message) unless error.code == "apply_locked"
+      raise
+    rescue StandardError => error
+      # Same as synchronous apply: a prepare failure (or any other
+      # pre-fork error) is persisted for apply-status, not lost.
+      manager.record_failure("apply_failed", Redactor.text("#{error.class.name}: #{error.message}"))
+      raise
+    end
+
+    def fork_apply_child(mgr, candidate)
+      return nil unless Process.respond_to?(:fork)
+
+      pid = Process.fork do
+        begin
+          Process.setsid
+        rescue StandardError
+          nil
+        end
+        begin
+          $stdin.reopen("/dev/null", "r")
+          $stdout.reopen("/dev/null", "w")
+          $stderr.reopen("/dev/null", "w")
+        rescue StandardError
+          nil
+        end
+        begin
+          mgr.apply_locked(candidate)
+        rescue StandardError => error
+          begin
+            mgr.record_failure("apply_failed", Redactor.text("#{error.class.name}: #{error.message}"), token: mgr.lock_token)
+          rescue StandardError
+            nil
+          end
+        ensure
+          mgr.release_lock if mgr.lock_held?
+        end
+        exit!(0)
+      end
+      pid
+    rescue NotImplementedError, SystemCallError
+      nil
+    end
+
+    def prepare_apply_candidate(payload = {})
+      draft = require_draft
+      check_preview_revision(payload, draft)
+      snapshot = @editor.load
+      @draft_store.check_base(snapshot.digest)
+      # Re-run validation server-side; the UI flow is not a trust boundary.
+      groups, known = @mihomo.groups_result
+      findings = @validator.validate(
+        draft,
+        groups.map { |group| group["name"] },
+        groups_known: known
+      ).select { |finding| finding["level"] == "error" }
+      unless findings.empty?
+        first = findings.first
+        raise Conflict.new(
+          "validation_failed",
+          "draft validation failed: #{first["path"]} #{first["message"]} (#{first["code"]})"
+        )
+      end
+      candidate = @editor.render(draft)
+      candidate["base_digest"] = snapshot.digest
+      candidate["draft_revision"] = draft["revision"]
+      # Only groups the enabled rules actually reference must survive apply;
+      # an unrelated subscription group disappearing is not a rollback
+      # reason. Builtins are excluded (Mihomo always provides them).
+      candidate["required_groups"] = Array(draft["rules"])
+        .select { |rule| rule.fetch("enabled", true) }
+        .map { |rule| rule["target"].to_s }
+        .reject { |target| target.empty? || Validator::BUILTIN_TARGETS.include?(target) }
+        .uniq
+      candidate["changed_providers"] = changed_provider_names(snapshot.to_draft, draft)
+      candidate
+    end
+
+    def apply_status(_payload)
+      manager.status
+    end
+
+    private
+
+    def require_draft
+      draft = @draft_store.read || raise(Conflict.new("no_draft", "draft does not exist"))
+      heal_empty_mappings(draft)
+      draft
+    end
+
+    def changed_provider_names(before, after)
+      before_by_name = Array(before["providers"]).each_with_object({}) do |provider, index|
+        index[provider["name"].to_s] = canonical_provider(provider)
+      end
+      Array(after["providers"]).each_with_object([]) do |provider, names|
+        name = provider["name"].to_s
+        names << name if before_by_name[name] != canonical_provider(provider)
+      end
+    end
+
+    def canonical_provider(provider)
+      copy = JSON.parse(JSON.generate(sanitize_json_value(provider)))
+      copy.delete("id")
+      copy.delete("url_redacted")
+      copy
+    end
+
+    def manager
+      ApplyManager.new(
+        rules_path: RULES_PATH,
+        filters_path: FILTERS_PATH,
+        backup_dir: BACKUP_DIR,
+        status_path: STATUS_PATH,
+        lock_path: LOCK_PATH,
+        draft_store: @draft_store,
+        candidate_builder: CandidateBuilder.new(runtime_config_path, CANDIDATE_DIR),
+        candidate_dir: CANDIDATE_DIR,
+        core_test_command: lambda do |candidate_path|
+          [CORE_PATH, "-t", "-d", "/etc/openclash", "-f", candidate_path]
+        end,
+        core_test_env: {"SAFE_PATHS" => ENV.fetch("SAFE_PATHS", CORE_SAFE_PATHS)},
+        reload_command: [INIT_PATH, "restart"],
+        controller_url: controller_config["url"],
+        controller_token: controller_config["token"]
+      )
+    end
+
+    def controller_config
+      ControllerConfig.load(runtime_config_path)
+    end
+
+    # The config OpenClash actually runs (UCI config_path, e.g.
+    # /etc/openclash/config/clash.yaml); /etc/openclash/config.yaml
+    # often does not exist, which made Apply fail with ENOENT when
+    # building the core-test candidate.
+    def runtime_config_path
+      @mihomo.config_paths.first || RUNTIME_CONFIG_PATH
+    end
+
+    # Redaction scope is deliberately narrow. Only true credential
+    # positions are masked in a public draft: provider URLs (with the
+    # url_redacted restore flow), provider extra/_raw (secret keys
+    # wholesale, other strings through Redactor.text, restored
+    # field-by-field on save), server-owned unmanaged lines (display
+    # only; save ignores the client's copy), and unknown fields.
+    # Everything the user edits as ordinary config -- rule payloads,
+    # targets/group names, notes, filter values and leading comments,
+    # provider names, proxy groups, inline payloads, paths -- is
+    # returned verbatim, so "token=promo" payloads and "Token: Shopping"
+    # group names round-trip instead of being permanently replaced by
+    # [REDACTED]. The trade-off: a real secret pasted into an ordinary
+    # field (an inline payload line, a rule note) is shown back to the
+    # authenticated owner who put it there; preview/diff text still
+    # passes Redactor.text, so it is masked there.
+    KNOWN_DRAFT_KEYS = %w[
+      rules providers fake_ip_filters unmanaged revision base_digest
+      created_at updated_at state
+    ].freeze
+    KNOWN_RULE_KEYS = %w[id enabled type payload target options note].freeze
+    KNOWN_FILTER_KEYS = %w[id value leading].freeze
+    KNOWN_PROVIDER_KEYS = %w[
+      id name type behavior url path interval format proxy payload
+      extra _raw url_redacted
+    ].freeze
+
+    PLACEHOLDER = "[REDACTED]"
+    REDACTED_URL = "[redacted-url]"
+    # Sentinel for "drop this field/element" during placeholder cleanup.
+    DROP_FIELD = Object.new.freeze
+
+    def public_draft(draft)
+      copy = JSON.parse(JSON.generate(sanitize_json_value(draft)))
+      copy.each do |key, value|
+        case key
+        when "providers"
+          Array(value).each do |provider|
+            redact_public_provider(provider) if provider.is_a?(Hash)
+          end
+        when "rules"
+          Array(value).each do |rule|
+            redact_unknown_keys(rule, KNOWN_RULE_KEYS) if rule.is_a?(Hash)
+          end
+        when "fake_ip_filters"
+          Array(value).each do |filter|
+            redact_unknown_keys(filter, KNOWN_FILTER_KEYS) if filter.is_a?(Hash)
+          end
+        when "unmanaged"
+          copy[key] = redact_strings(value)
+        when *KNOWN_DRAFT_KEYS
+          next
+        else
+          copy[key] = redact_value(value, key)
+        end
+      end
+      copy
+    end
+
+    def redact_public_provider(provider)
+      if provider["url"] && !provider["url"].to_s.empty?
+        original_url = provider["url"].to_s
+        provider["url"] = Redactor.url(original_url)
+        # Only claim redaction when something was actually stripped:
+        # url_redacted drives the "token hidden" hint and the secret
+        # restore flow, and a clean URL needs neither -- it round-trips
+        # verbatim, and an explicit edit still arrives as
+        # url_redacted == false from the frontend.
+        if Redactor.url_redacted?(original_url)
+          provider["url_redacted"] = true
+        else
+          provider.delete("url_redacted")
+        end
+      else
+        provider.delete("url_redacted")
+      end
+      provider["extra"] = redact_value(provider["extra"]) if provider.key?("extra")
+      provider["_raw"] = redact_value(provider["_raw"]) if provider.key?("_raw")
+      redact_unknown_keys(provider, KNOWN_PROVIDER_KEYS)
+    end
+
+    def redact_unknown_keys(hash, known_keys)
+      hash.each_key do |key|
+        hash[key] = redact_value(hash[key], key) unless known_keys.include?(key.to_s)
+      end
+    end
+
+    # Unmanaged layout is server-owned and never trusted from the
+    # client, so masking its strings cannot destroy data on save.
+    def redact_strings(value)
+      case value
+      when Hash
+        value.each_with_object({}) do |(key, item), result|
+          result[key] = redact_strings(item)
+        end
+      when Array
+        value.map { |item| redact_strings(item) }
+      when String
+        Redactor.text(value)
+      else
+        value
+      end
+    end
+
+    def redact_value(value, key = nil)
+      if key && Redactor.sensitive_key?(key) && !value.nil? && value != ""
+        return PLACEHOLDER
+      end
+
+      case value
+      when Hash
+        value.each_with_object({}) { |(k, item), result| result[k] = redact_value(item, k) }
+      when Array
+        value.map { |item| redact_value(item, key) }
+      when String
+        Redactor.text(value)
+      else
+        value
+      end
+    end
+
+    # Apply is bound to the previewed revision. A missing/null
+    # preview_revision is rejected too: allowing it would let any
+    # caller skip the preview binding by omitting the field, and the
+    # current frontend always sends it (null only when it has no
+    # preview, which must preview first anyway).
+    def check_preview_revision(payload, draft)
+      preview_revision = payload.is_a?(Hash) ? payload["preview_revision"] : nil
+      if !preview_revision.nil? && !preview_revision.to_s.empty? &&
+         !draft["revision"].nil? &&
+         preview_revision.to_s == draft["revision"].to_s
+        return true
+      end
+
+      raise Conflict.new(
+        "preview_stale",
+        "draft changed since preview; preview again before applying"
+      )
+    end
+
+    def restore_provider_secrets(draft, source_providers)
+      copy = JSON.parse(JSON.generate(sanitize_json_value(draft)))
+      # Id and name are separate namespaces: one provider's name must
+      # never shadow another's id (or vice versa), and nil/empty keys
+      # must not become a bucket every unnamed provider restores from.
+      source_by_id = {}
+      source_by_name = {}
+      source_providers.each do |provider|
+        id = provider["id"].to_s
+        name = provider["name"].to_s
+        source_by_id[id] = provider unless id.empty?
+        source_by_name[name] = provider unless name.empty?
+      end
+      copy.fetch("providers", []).each do |provider|
+        id = provider["id"].to_s
+        name = provider["name"].to_s
+        source = (source_by_id[id] unless id.empty?) ||
+                 (source_by_name[name] unless name.empty?)
+        unless source
+          strip_provider_placeholders(provider)
+          next
+        end
+        # Switching provider type (http -> file/inline) is an explicit
+        # credential removal; the old URL/headers must not come back,
+        # and their [REDACTED] placeholders must not be stored or
+        # rendered either. Non-placeholder extra fields the user kept
+        # or typed after the switch survive.
+        type_switched = provider["type"] && source["type"] && provider["type"] != source["type"]
+        if type_switched
+          if provider["type"] != "http" || placeholder_url?(provider, source)
+            provider.delete("url")
+          end
+          provider.delete("url_redacted")
+          strip_extra_placeholders(provider)
+          strip_unknown_placeholders(provider)
+          next
+        end
+        # url_redacted == false means the user explicitly edited the URL
+        # (cleared it or stripped the token); empty URL is a clear too.
+        # Only an untouched redacted URL gets its secret restored.
+        explicitly_edited = provider.key?("url_redacted") && provider["url_redacted"] == false
+        unchanged_redacted_url = provider["url_redacted"] &&
+                                 !provider["url"].to_s.empty? &&
+                                 provider["url"] == Redactor.url(source["url"])
+        if source.key?("url") && unchanged_redacted_url && !explicitly_edited
+          provider["url"] = source["url"]
+        elsif placeholder_url?(provider)
+          # Edited around the placeholder (or a literal placeholder):
+          # never store/render it as a URL. Dropping the field makes
+          # validation ask for a real URL instead of applying a broken
+          # redacted one.
+          provider.delete("url")
+        end
+        provider.delete("url_redacted")
+        restore_extra_field(provider, source, "extra")
+        restore_extra_field(provider, source, "_raw")
+        strip_unknown_placeholders(provider)
+      end
+      copy
+    end
+
+    def placeholder_url?(provider, source = nil)
+      url = provider["url"].to_s
+      return true if url.include?(PLACEHOLDER) || url == REDACTED_URL
+      return true if provider["url_redacted"] && source &&
+                     url == Redactor.url(source["url"])
+
+      false
+    end
+
+    # No source to restore from (new provider, or its source is gone):
+    # placeholders are dropped field-by-field, real values the user
+    # typed are kept, and the rest of extra is never deleted wholesale.
+    def strip_provider_placeholders(provider)
+      if provider["url_redacted"] || placeholder_url?(provider)
+        provider.delete("url")
+      end
+      provider.delete("url_redacted")
+      strip_extra_placeholders(provider)
+      strip_unknown_placeholders(provider)
+    end
+
+    def strip_extra_placeholders(provider)
+      if provider.key?("extra") && !provider["extra"].nil?
+        stripped = strip_placeholders(provider["extra"])
+        provider["extra"] = stripped.equal?(DROP_FIELD) ? {} : stripped
+      end
+      if provider.key?("_raw") && !provider["_raw"].nil?
+        stripped = strip_placeholders(provider["_raw"])
+        if stripped.equal?(DROP_FIELD)
+          provider.delete("_raw")
+        else
+          provider["_raw"] = stripped
+        end
+      end
+    end
+
+    def strip_unknown_placeholders(provider)
+      provider.keys.each do |key|
+        next if KNOWN_PROVIDER_KEYS.include?(key.to_s)
+
+        stripped = strip_placeholders(provider[key], key)
+        if stripped.equal?(DROP_FIELD)
+          provider.delete(key)
+        else
+          provider[key] = stripped
+        end
+      end
+    end
+
+    def restore_extra_field(provider, source, field)
+      return unless provider.key?(field) && !provider[field].nil?
+
+      restored =
+        if source.key?(field)
+          restore_secret_value(provider[field], source[field])
+        else
+          strip_placeholders(provider[field])
+        end
+      if restored.equal?(DROP_FIELD)
+        if field == "extra"
+          provider[field] = {}
+        else
+          provider.delete(field)
+        end
+      else
+        provider[field] = restored
+      end
+    end
+
+    # Field-by-field (recursive) restore: a field that still equals the
+    # redacted form of the source value gets the source value back;
+    # a field the user changed keeps the user's value; a field the user
+    # deleted stays deleted; a field the user added is kept unless it
+    # is only a placeholder. One [REDACTED] anywhere no longer causes
+    # the whole extra to be overwritten by the source.
+    def restore_secret_value(incoming, source, key = nil)
+      redacted_source = redact_value(source, key)
+      return deep_copy(source) if incoming == redacted_source && incoming != source
+      # No placeholder-only shortcut: an incoming hash/array whose
+      # values are all placeholders must still recurse field by field,
+      # or fields the user deleted resurrect from the source and
+      # fields the user added are lost. The recursive branches below
+      # restore each placeholder leaf against its own source field
+      # (including ["[REDACTED]"] header lists, whose element matches
+      # the redacted form of the source element).
+
+      case incoming
+      when Hash
+        return strip_placeholders(incoming, key) unless source.is_a?(Hash)
+
+        incoming.each_with_object({}) do |(field, value), result|
+          restored =
+            if source.key?(field)
+              restore_secret_value(value, source[field], field)
+            else
+              strip_placeholders(value, field)
+            end
+          result[field] = restored unless restored.equal?(DROP_FIELD)
+        end
+      when Array
+        return strip_placeholders(incoming, key) unless source.is_a?(Array)
+
+        incoming.each_with_index.each_with_object([]) do |(value, index), result|
+          restored =
+            if index < source.length
+              restore_secret_value(value, source[index], key)
+            else
+              strip_placeholders(value, key)
+            end
+          result << restored unless restored.equal?(DROP_FIELD)
+        end
+      when String
+        if incoming.include?(PLACEHOLDER) || incoming.include?(REDACTED_URL)
+          # Edited around a placeholder in a non-secret string
+          # ("token=[REDACTED]&x=2"): put the secret segment back and
+          # keep the edit. Under a secret key, or when the segments do
+          # not line up, drop the field rather than store/render the
+          # placeholder as a credential.
+          unless Redactor.sensitive_key?(key)
+            restored = restore_placeholder_segments(incoming, source, redacted_source)
+            return restored if restored
+          end
+          return DROP_FIELD
+        end
+        incoming
+      else
+        incoming
+      end
+    end
+
+    def restore_placeholder_segments(incoming, source, redacted_source)
+      return nil unless source.is_a?(String) && redacted_source.is_a?(String) &&
+                        redacted_source.include?(PLACEHOLDER)
+      return nil unless incoming.scan(PLACEHOLDER).length ==
+                        redacted_source.scan(PLACEHOLDER).length
+
+      parts = redacted_source.split(PLACEHOLDER, -1)
+      pattern = /\A#{parts.map { |part| Regexp.escape(part) }.join("(.*?)")}\z/m
+      match = source.match(pattern)
+      return nil unless match
+
+      result = incoming.dup
+      match.captures.each do |secret|
+        result = result.sub(PLACEHOLDER) { secret }
+      end
+      result
+    end
+
+    def placeholder_only?(value)
+      case value
+      when String
+        value == PLACEHOLDER || value == REDACTED_URL
+      when Array
+        !value.empty? && value.all? { |item| placeholder_only?(item) }
+      when Hash
+        !value.empty? && value.values.all? { |item| placeholder_only?(item) }
+      else
+        false
+      end
+    end
+
+    # Remove placeholder-only fields/elements, keeping everything else.
+    # A literal "[REDACTED]" the user typed as a value is
+    # indistinguishable from the placeholder, so that one field is
+    # dropped rather than written into the config as a credential;
+    # sibling fields are unaffected.
+    def strip_placeholders(value, key = nil)
+      return DROP_FIELD if placeholder_only?(value)
+
+      case value
+      when Hash
+        value.each_with_object({}) do |(field, item), result|
+          stripped = strip_placeholders(item, field)
+          result[field] = stripped unless stripped.equal?(DROP_FIELD)
+        end
+      when Array
+        value.each_with_object([]) do |item, result|
+          stripped = strip_placeholders(item, key)
+          result << stripped unless stripped.equal?(DROP_FIELD)
+        end
+      when String
+        if value.include?(PLACEHOLDER) || value.include?(REDACTED_URL)
+          DROP_FIELD
+        else
+          value
+        end
+      else
+        value
+      end
+    end
+
+    def deep_copy(value)
+      JSON.parse(JSON.generate(sanitize_json_value(value)))
+    end
+  end
+end

@@ -1,0 +1,178 @@
+#!/bin/sh
+set -eu
+
+if [ "$#" -ne 2 ]; then
+  echo "usage: $0 <sdk-dir> <apk|ipk>" >&2
+  exit 64
+fi
+
+sdk_dir=$(CDPATH= cd -- "$1" && pwd)
+package_type=$2
+case "$package_type" in
+  apk|ipk) ;;
+  *)
+    echo "package type must be apk or ipk" >&2
+    exit 64
+    ;;
+esac
+
+root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+package_name=luci-app-openclash-rules-studio
+source_package="$root/package/$package_name"
+dist_dir=${RULES_STUDIO_DIST_DIR:-"$root/dist"}
+
+[ -f "$sdk_dir/Makefile" ] || {
+  echo "SDK Makefile not found: $sdk_dir" >&2
+  exit 1
+}
+[ -d "$source_package/root" ] || {
+  echo "package root not found: $source_package/root" >&2
+  exit 1
+}
+
+make_value() {
+  sed -n "s/^$1:=//p" "$source_package/Makefile" | head -n 1
+}
+
+package_version=$(make_value PKG_VERSION)
+package_release=$(make_value PKG_RELEASE)
+package_license=$(make_value PKG_LICENSE)
+package_maintainer=$(make_value PKG_MAINTAINER)
+apk_version="${package_version}-r${package_release}"
+opkg_version="${package_version}-r${package_release}"
+
+[ -n "$package_version" ] && [ -n "$package_release" ] || {
+  echo "package version is incomplete in $source_package/Makefile" >&2
+  exit 1
+}
+
+for command_name in find tar mktemp; do
+  command -v "$command_name" >/dev/null 2>&1 || {
+    echo "required build command not found: $command_name" >&2
+    exit 1
+  }
+done
+
+tar_tool=${TAR_TOOL:-}
+if [ -z "$tar_tool" ] && [ -x "$sdk_dir/staging_dir/host/bin/tar" ]; then
+  tar_tool="$sdk_dir/staging_dir/host/bin/tar"
+fi
+[ -n "$tar_tool" ] || tar_tool=$(command -v tar)
+
+work_dir=$(mktemp -d "${TMPDIR:-/tmp}/rules-studio-package.XXXXXX")
+data_root="$work_dir/data"
+mkdir -p "$data_root"
+cp -R "$source_package/root/." "$data_root/"
+
+# macOS resource forks must never become package payload.
+find "$data_root" \( -name '._*' -o -name '.DS_Store' \) -type f -delete
+
+sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    shasum -a 256 "$1" | awk '{print $1}'
+  fi
+}
+
+cleanup() {
+  rm -rf "$work_dir"
+}
+trap cleanup EXIT HUP INT TERM
+
+mkdir -p "$dist_dir"
+
+build_apk() {
+  apk_tool=${APK_TOOL:-}
+  if [ -z "$apk_tool" ]; then
+    for candidate in \
+      "$sdk_dir/staging_dir/host/bin/apk" \
+      "$sdk_dir/host/bin/apk"
+    do
+      if [ -x "$candidate" ]; then
+        apk_tool=$candidate
+        break
+      fi
+    done
+  fi
+  [ -n "$apk_tool" ] && [ -x "$apk_tool" ] || {
+    echo "apk mkpkg tool not found in SDK: $sdk_dir" >&2
+    exit 1
+  }
+
+  # Ruby and OpenClash are firmware components on the target iStoreOS image,
+  # so they are checked by the installer instead of declared as missing APK
+  # packages. The source Makefile retains their standard package dependencies.
+  apk_depends=${APK_DEPENDS:-"luci-base luci-compat luci-lib-jsonc luci-lib-nixio"}
+  conffile=etc/openclash/rules-studio/settings.json
+  conffile_sha=$(sha256_file "$data_root/$conffile")
+  apk_db="$data_root/lib/apk/packages"
+  mkdir -p "$apk_db"
+  printf '%s\n' "$conffile" > "$apk_db/$package_name.conffiles"
+  printf '%s %s\n' "$conffile" "$conffile_sha" > "$apk_db/$package_name.conffiles_static"
+  artifact="$dist_dir/${package_name}-${apk_version}.apk"
+  rm -f "$artifact"
+  SOURCE_DATE_EPOCH=0 "$apk_tool" mkpkg \
+    --files "$data_root" \
+    --output "$artifact" \
+    --info "name:$package_name" \
+    --info "version:$apk_version" \
+    --info "description:Manage OpenClash rules, providers, and Fake-IP exclusions safely." \
+    --info "arch:noarch" \
+    --info "license:$package_license" \
+    --info "origin:$package_name" \
+    --info "maintainer:$package_maintainer" \
+    --info "depends:$apk_depends"
+}
+
+build_ipk() {
+  command -v ar >/dev/null 2>&1 || {
+    echo "required build command not found: ar" >&2
+    exit 1
+  }
+  control_root="$work_dir/control"
+  mkdir -p "$control_root"
+  cat > "$control_root/control" <<EOF
+Package: $package_name
+Version: $opkg_version
+Depends: luci-base, luci-compat, luci-lib-jsonc, luci-lib-nixio, ruby, ruby-digest, curl, luci-app-openclash
+Section: luci
+Priority: optional
+Architecture: all
+Maintainer: $package_maintainer
+Description: Manage OpenClash rules, providers, and Fake-IP exclusions safely.
+EOF
+  printf '/etc/openclash/rules-studio/settings.json\n' > "$control_root/conffiles"
+  if "$tar_tool" --help 2>&1 | grep -q -- '--owner'; then
+    "$tar_tool" --format=ustar --owner=0 --group=0 -czf "$work_dir/control.tar.gz" \
+      -C "$control_root" ./control ./conffiles
+    "$tar_tool" --format=ustar --owner=0 --group=0 -czf "$work_dir/data.tar.gz" \
+      -C "$data_root" .
+  else
+    "$tar_tool" -czf "$work_dir/control.tar.gz" \
+      -C "$control_root" ./control ./conffiles
+    "$tar_tool" -czf "$work_dir/data.tar.gz" -C "$data_root" .
+  fi
+  printf '2.0\n' > "$work_dir/debian-binary"
+
+  artifact="$dist_dir/${package_name}_${package_version}-r${package_release}_all.ipk"
+  rm -f "$artifact"
+  (
+    cd "$work_dir"
+    ar rcs "$artifact" debian-binary control.tar.gz data.tar.gz
+  )
+}
+
+case "$package_type" in
+  apk) build_apk ;;
+  ipk) build_ipk ;;
+esac
+
+[ -s "$artifact" ] || {
+  echo "package artifact was not produced: $artifact" >&2
+  exit 1
+}
+
+artifact_sha=$(sha256_file "$artifact")
+printf '%s  %s\n' "$artifact_sha" "$(basename "$artifact")" > "$artifact.sha256"
+printf 'built=%s\n' "$artifact"

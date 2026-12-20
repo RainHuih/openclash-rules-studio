@@ -1,0 +1,49 @@
+#!/bin/sh
+set -eu
+
+host=${1:-192.168.1.1}
+root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+run_id="$(date +%s)-$$"
+remote_bundle="/tmp/rules-studio-install-${run_id}.tgz"
+remote_dir="/tmp/rules-studio-install-${run_id}"
+local_bundle=$(mktemp "${TMPDIR:-/tmp}/rules-studio-install.XXXXXX.tgz")
+
+cleanup() {
+  rm -f "$local_bundle"
+}
+trap cleanup EXIT HUP INT TERM
+
+COPYFILE_DISABLE=1 tar \
+  --no-xattrs \
+  --no-acls \
+  --no-fflags \
+  -czf "$local_bundle" \
+  -C "$root" \
+  README.md scripts package tests
+
+"$root/scripts/router-scp" "$host" "$local_bundle" "$remote_bundle"
+
+"$root/scripts/router-ssh" "$host" "
+set -eu
+mkdir -p '$remote_dir'
+tar -xzf '$remote_bundle' -C '$remote_dir'
+test -f '/etc/config/openclash'
+test -x '/etc/openclash/core/clash_meta'
+test -f '/etc/openclash/custom/openclash_custom_rules.list'
+test -f '/etc/openclash/custom/openclash_custom_fake_filter.list'
+test -x '/usr/bin/ruby'
+sdk=\$(find /root/rules-studio-build/sdk -maxdepth 1 -mindepth 1 -type d | head -n 1)
+test -n \"\$sdk\"
+cd '$remote_dir'
+artifact=\$(./scripts/build-package \"\$sdk\" apk | sed -n 's/^built=//p')
+test -s \"\$artifact\"
+apk add --allow-untrusted --force-reinstall \"\$artifact\"
+ruby -e 'require \"/usr/libexec/openclash-rules-studio/lib/runtime\"; abort unless JSON.parse(JSON.generate({\"ok\"=>true}))[\"ok\"]'
+find /tmp -maxdepth 1 -type f -name 'luci-indexcache*' -delete 2>/dev/null || true
+/etc/init.d/uhttpd restart
+/etc/init.d/openclash status >/dev/null
+apk info -e luci-app-openclash-rules-studio
+printf 'installed=%s\n' \"\$artifact\"
+"
+
+printf 'Rules Studio installed on %s\n' "$host"

@@ -1,0 +1,352 @@
+require_relative "test_helper"
+$LOAD_PATH.unshift File.join(
+  TestPaths::PACKAGE, "root", "usr", "libexec", "openclash-rules-studio", "lib"
+)
+require "rule_tester"
+require "tmpdir"
+require "fileutils"
+
+class RuleTesterTest < Minitest::Test
+  include OpenclashRulesStudio
+
+  RULES = <<~YAML
+    rule-providers: {}
+    rules:
+        - DOMAIN,exact.example.com,DIRECT
+        - DOMAIN-SUFFIX,example.com,Proxy
+        - DOMAIN-KEYWORD,tracker,REJECT
+        - DOMAIN-REGEX,^ads\\d+\\.example\\.net$,REJECT
+        - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+        - IP-CIDR6,fd00::/8,DIRECT
+        - DST-PORT,8443,Proxy
+        - GEOIP,CN,DIRECT
+        - RULE-SET,ads,REJECT
+    # rules-studio-disabled: DOMAIN-SUFFIX,disabled.example.org,Proxy
+        - MATCH,Fallback
+  YAML
+
+  def tester(text = RULES)
+    RuleTester.from_text(text)
+  end
+
+  def test_domain_exact_beats_suffix
+    result = tester.test("exact.example.com")
+    assert_equal "DIRECT", result["matched"]["target"]
+    assert_equal 1, result["matched"]["index"]
+    assert_equal "domain", result["input"]["kind"]
+    assert_equal [], result["preceding_unknowns"]
+  end
+
+  def test_domain_suffix_and_case_insensitive
+    result = tester.test("WWW.Example.COM:443")
+    assert_equal "Proxy", result["matched"]["target"]
+    assert_equal 2, result["matched"]["index"]
+    assert_equal 443, result["input"]["port"]
+    assert_equal "www.example.com", result["input"]["host"]
+  end
+
+  def test_suffix_does_not_match_lookalike
+    result = tester.test("notexample.com")
+    assert_equal "MATCH", result["matched"]["type"]
+    assert_equal "Fallback", result["matched"]["target"]
+  end
+
+  def test_keyword_and_regex
+    assert_equal "REJECT", tester.test("x-tracker-y.test")["matched"]["target"]
+    assert_equal "REJECT", tester.test("ads42.example.net")["matched"]["target"]
+  end
+
+  def test_ipv4_cidr_and_port_rule
+    result = tester.test("10.1.2.3")
+    assert_equal "IP-CIDR", result["matched"]["type"]
+    assert_equal "ipv4", result["input"]["kind"]
+
+    result = tester.test("8.8.8.8:8443")
+    assert_equal "DST-PORT", result["matched"]["type"]
+    assert_equal "Proxy", result["matched"]["target"]
+  end
+
+  def test_ipv6_cidr_bracketed_with_port
+    result = tester.test("[fd00::1]:53")
+    assert_equal "IP-CIDR6", result["matched"]["type"]
+    assert_equal "ipv6", result["input"]["kind"]
+    assert_equal 53, result["input"]["port"]
+  end
+
+  def test_unknowns_before_match_are_reported
+    result = tester.test("unmatched.test")
+    assert_equal "MATCH", result["matched"]["type"]
+    reasons = result["preceding_unknowns"].map { |entry| entry["reason"] }
+    assert_includes reasons, "needs GeoIP database"
+    assert_includes reasons, 'rule provider "ads" is not defined'
+    # IP-CIDR with no-resolve is a definite no for a domain, but
+    # IP-CIDR6 without it needs DNS, so it is unknown.
+    assert_includes reasons, "needs DNS resolution"
+    assert_equal result["preceding_unknowns"].length,
+                 result["preceding_unknown_count"]
+  end
+
+  def test_disabled_rules_are_skipped_and_counted
+    result = tester.test("disabled.example.org")
+    refute_equal "DOMAIN-SUFFIX", result["matched"]["type"]
+    assert_equal 1, result["disabled_skipped"]
+  end
+
+  def test_no_match_without_match_rule
+    result = tester.test("other.test")
+    # RULES has MATCH, so use a list without it.
+    text = "rules:\n    - DOMAIN,a.test,DIRECT\n"
+    result = tester(text).test("b.test")
+    assert_nil result["matched"]
+    assert_equal 1, result["evaluated"]
+    assert_equal 1, result["total_rules"]
+  end
+
+  def test_url_input_keeps_host_and_port
+    result = tester.test("https://www.example.com:8443/path?q=1")
+    assert_equal "www.example.com", result["input"]["host"]
+    assert_equal 8443, result["input"]["port"]
+  end
+
+  def test_invalid_inputs_raise_readable_errors
+    ["", "  ", "exa mple.com", "999.1.1.1", "example.com:0",
+     "example.com:99999", "example.com:abc", "-bad-.com", "a..b"].each do |bad|
+      assert_raises(RuleTester::InvalidInput, bad.inspect) { tester.test(bad) }
+    end
+  end
+
+  def test_quoted_rule_and_note_round_trip
+    text = <<~YAML
+      rules:
+          - 'DOMAIN-SUFFIX,quoted.example.com,Proxy' # my note
+          - MATCH,DIRECT
+    YAML
+    result = tester(text).test("a.quoted.example.com")
+    assert_equal "Proxy", result["matched"]["target"]
+    assert_equal "DOMAIN-SUFFIX,quoted.example.com,Proxy",
+                 result["matched"]["text"]
+  end
+  # --- RULE-SET local evaluation -----------------------------------
+
+  def with_provider_files(files)
+    Dir.mktmpdir do |root|
+      dir = File.join(root, "rule_provider")
+      FileUtils.mkdir_p(dir)
+      files.each { |name, content| File.write(File.join(dir, name), content) }
+      yield root
+    end
+  end
+
+  def ruleset_tester(providers, root, extra_rules: "")
+    text = <<~YAML
+      rules:
+          - RULE-SET,ads,REJECT
+      #{extra_rules}    - MATCH,Fallback
+    YAML
+    RuleTester.from_text(text, providers: providers, file_root: root)
+  end
+
+  def test_ruleset_domain_yaml_suffix_exact_and_subdomain_only
+    with_provider_files(
+      "ads.yaml" => "payload:\n  - '+.ads.example.com'\n  - exact.example.net\n  - .sub.example.org\n"
+    ) do |root|
+      providers = [{"name" => "ads", "type" => "http", "behavior" => "domain",
+                    "format" => "yaml",
+                    "path" => "./rule_provider/ads.yaml"}]
+      tester = ruleset_tester(providers, root)
+
+      result = tester.test("www.ads.example.com")
+      assert_equal "REJECT", result["matched"]["target"]
+      assert_equal "ads", result["matched"]["provider"]
+      assert_equal "+.ads.example.com", result["matched"]["provider_entry"]
+      assert_equal [], result["preceding_unknowns"]
+
+      assert_equal "REJECT", tester.test("ads.example.com")["matched"]["target"]
+      assert_equal "REJECT", tester.test("exact.example.net")["matched"]["target"]
+      assert_equal "Fallback", tester.test("www.exact.example.net")["matched"]["target"]
+      assert_equal "REJECT", tester.test("a.sub.example.org")["matched"]["target"]
+      assert_equal "Fallback", tester.test("sub.example.org")["matched"]["target"]
+    end
+  end
+
+  def test_ruleset_domain_text_default_path
+    with_provider_files("ads.list" => "# comment\n\n+.tracker.example.com\n") do |root|
+      providers = [{"name" => "ads", "type" => "http", "behavior" => "domain",
+                    "format" => "text"}]
+      result = ruleset_tester(providers, root).test("x.tracker.example.com")
+      assert_equal "REJECT", result["matched"]["target"]
+      assert_equal "+.tracker.example.com", result["matched"]["provider_entry"]
+    end
+  end
+
+  def test_ruleset_ipcidr_and_domain_input
+    with_provider_files(
+      "ads.yaml" => "payload:\n  - 10.0.0.0/8\n  - fd00::/8\n"
+    ) do |root|
+      providers = [{"name" => "ads", "type" => "file", "behavior" => "ipcidr",
+                    "path" => "/etc/openclash/rule_provider/ads.yaml"}]
+      tester = ruleset_tester(providers, root)
+      result = tester.test("10.2.3.4")
+      assert_equal "REJECT", result["matched"]["target"]
+      assert_equal "10.0.0.0/8", result["matched"]["provider_entry"]
+      assert_equal "REJECT", tester.test("fd00::9")["matched"]["target"]
+      assert_equal "Fallback", tester.test("8.8.8.8")["matched"]["target"]
+
+      result = tester.test("www.example.com")
+      assert_equal "Fallback", result["matched"]["target"]
+      assert_includes result["preceding_unknowns"].map { |u| u["reason"] },
+                      "needs DNS resolution"
+    end
+  end
+
+  def test_ruleset_ipcidr_no_resolve_is_definite_no_for_domain
+    with_provider_files("ads.yaml" => "payload:\n  - 10.0.0.0/8\n") do |root|
+      providers = [{"name" => "ads", "type" => "file", "behavior" => "ipcidr",
+                    "path" => "./rule_provider/ads.yaml"}]
+      text = "rules:\n    - RULE-SET,ads,REJECT,no-resolve\n    - MATCH,Fallback\n"
+      result = RuleTester.from_text(text, providers: providers, file_root: root)
+                         .test("www.example.com")
+      assert_equal "Fallback", result["matched"]["target"]
+      assert_equal [], result["preceding_unknowns"]
+    end
+  end
+
+  def test_ruleset_classical_recursion_and_nested_unknown
+    with_provider_files(
+      "ads.list" => "DOMAIN-SUFFIX,classical.example.com\nDOMAIN-KEYWORD,banner\n"
+    ) do |root|
+      providers = [{"name" => "ads", "type" => "http", "behavior" => "classical",
+                    "format" => "text", "path" => "./rule_provider/ads.list"}]
+      tester = ruleset_tester(providers, root)
+      result = tester.test("a.classical.example.com")
+      assert_equal "REJECT", result["matched"]["target"]
+      assert_equal "DOMAIN-SUFFIX,classical.example.com",
+                   result["matched"]["provider_entry"]
+      assert_equal "REJECT", tester.test("x-banner.example.net")["matched"]["target"]
+      assert_equal "Fallback", tester.test("other.example.net")["matched"]["target"]
+    end
+
+    with_provider_files("ads.list" => "RULE-SET,other\n") do |root|
+      providers = [{"name" => "ads", "type" => "http", "behavior" => "classical",
+                    "format" => "text", "path" => "./rule_provider/ads.list"}]
+      result = ruleset_tester(providers, root).test("a.example.com")
+      assert_equal "Fallback", result["matched"]["target"]
+      assert_includes result["preceding_unknowns"].map { |u| u["reason"] },
+                      "nested RULE-SET not evaluated locally"
+    end
+  end
+
+  def test_ruleset_mrs_and_missing_file_are_unknown
+    with_provider_files({}) do |root|
+      mrs = [{"name" => "ads", "type" => "http", "behavior" => "domain",
+              "format" => "mrs", "path" => "./rule_provider/ads.mrs"}]
+      result = ruleset_tester(mrs, root).test("a.example.com")
+      assert_includes result["preceding_unknowns"].map { |u| u["reason"] },
+                      "mrs binary provider cannot be evaluated locally"
+
+      missing = [{"name" => "ads", "type" => "http", "behavior" => "domain",
+                  "format" => "yaml", "path" => "./rule_provider/ads.yaml"}]
+      result = ruleset_tester(missing, root).test("a.example.com")
+      assert_includes result["preceding_unknowns"].map { |u| u["reason"] },
+                      "rule provider file not found: ads.yaml"
+    end
+  end
+
+  # An inline provider's block-scalar payload containing a "rules:"
+  # line must not hijack the tester into treating payload text as
+  # the live rules section.
+  def test_block_scalar_payload_cannot_hijack_rules_section
+    text = <<~YAML
+      rule-providers:
+        P:
+          type: inline
+          behavior: classical
+          payload:
+            - |
+              rules:
+                - DOMAIN,evil.example.com,REJECT
+      rules:
+          - DOMAIN,real.example.com,DIRECT
+          - MATCH,Fallback
+    YAML
+    result = tester(text).test("evil.example.com")
+
+    assert_equal "MATCH", result["matched"]["type"]
+    assert_equal "Fallback", result["matched"]["target"]
+    assert_equal 2, result["total_rules"]
+    assert_equal "DIRECT", tester(text).test("real.example.com")["matched"]["target"]
+  end
+
+  # Aggregate DOMAIN-REGEX budget: past the shared deadline every
+  # further pattern reports unknown instead of burning the
+  # per-pattern timeout once per rule. Ruby >= 3.2 memoizes
+  # catastrophic patterns like (a+)+b, so they no longer burn any
+  # time to exhaust the budget with; shrink the aggregate budget
+  # to zero to exercise the deadline/reporting path deterministically.
+  def test_domain_regex_aggregate_time_budget
+    skip "Regexp timeout unsupported" unless defined?(Regexp::TimeoutError)
+
+    rules = (1..30).map { "    - DOMAIN-REGEX,(a+)+b,REJECT" }.join("\n")
+    text = "rules:\n#{rules}\n    - MATCH,Fallback\n"
+    original = RuleTester::MAX_REGEX_TOTAL_SECONDS
+    verbose = $VERBOSE
+    begin
+      $VERBOSE = nil
+      RuleTester.send(:remove_const, :MAX_REGEX_TOTAL_SECONDS)
+      RuleTester.const_set(:MAX_REGEX_TOTAL_SECONDS, 0.0)
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      result = tester(text).test("#{"a" * 30}.example.com")
+      elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+    ensure
+      $VERBOSE = nil
+      RuleTester.send(:remove_const, :MAX_REGEX_TOTAL_SECONDS)
+      RuleTester.const_set(:MAX_REGEX_TOTAL_SECONDS, original)
+      $VERBOSE = verbose
+    end
+
+    assert_operator elapsed, :<, 2.0
+    assert_equal "Fallback", result["matched"]["target"]
+    reasons = result["preceding_unknowns"].map { |u| u["reason"] }
+    assert_includes reasons, "regular expression time budget exceeded"
+  end
+
+  # A symlinked provider *directory* must not escape either: the
+  # allowed dir is anchored at the file root, not realpath'd
+  # through the link.
+  def test_ruleset_provider_dir_symlink_escape
+    Dir.mktmpdir do |root|
+      outside = File.join(root, "outside")
+      FileUtils.mkdir_p(outside)
+      File.write(File.join(outside, "ads.yaml"),
+                 "payload:\n  - '+.example.com'\n")
+      File.symlink(outside, File.join(root, "rule_provider"))
+      providers = [{"name" => "ads", "type" => "file", "behavior" => "domain",
+                    "path" => "./rule_provider/ads.yaml"}]
+      result = ruleset_tester(providers, root).test("a.example.com")
+
+      assert_equal "Fallback", result["matched"]["target"]
+      assert_includes result["preceding_unknowns"].map { |u| u["reason"] },
+                      "rule provider file path is not allowed"
+    end
+  end
+
+  def test_ruleset_inline_provider_and_symlink_escape
+    providers = [{"name" => "ads", "type" => "inline", "behavior" => "domain",
+                  "payload" => ["+.inline.example.com"]}]
+    result = ruleset_tester(providers, "/nonexistent").test("a.inline.example.com")
+    assert_equal "REJECT", result["matched"]["target"]
+
+    with_provider_files({}) do |root|
+      outside = File.join(root, "secret.yaml")
+      File.write(outside, "payload:\n  - '+.example.com'\n")
+      File.symlink(outside, File.join(root, "rule_provider", "ads.yaml"))
+      providers = [{"name" => "ads", "type" => "file", "behavior" => "domain",
+                    "path" => "./rule_provider/ads.yaml"}]
+      result = ruleset_tester(providers, root).test("a.example.com")
+      assert_equal "Fallback", result["matched"]["target"]
+      assert_includes result["preceding_unknowns"].map { |u| u["reason"] },
+                      "rule provider file path is not allowed"
+    end
+  end
+
+end

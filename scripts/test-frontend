@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+
+if [ -d tests/frontend ] && find tests/frontend -name '*.test.mjs' -print -quit | grep -q .; then
+  node --test tests/frontend/*.test.mjs
+else
+  echo "No frontend tests yet"
+fi

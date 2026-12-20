@@ -1,0 +1,772 @@
+require_relative "runtime"
+require_relative "file_editor"
+
+module OpenclashRulesStudio
+  # Local, no-network evaluation of the rule list against one domain
+  # or IP (optionally with a destination port): which rule matches
+  # first, and what target it sends traffic to.
+  #
+  # RULE-SET rules are evaluated against the provider's local file
+  # (domain/ipcidr/classical behavior; mrs binary cannot be parsed).
+  # Rules that need data this process does not have (GEOIP/GEOSITE
+  # databases, process/uid context, DNS resolution for IP rules
+  # against a domain) are reported as
+  # "unknown" instead of guessed: the result carries the first
+  # definite match plus every unknown rule before it that might have
+  # matched earlier in the real core.
+  class RuleTester
+    class InvalidInput < StandardError; end
+
+    MAX_INPUT_LENGTH = 512
+    MAX_UNKNOWNS_REPORTED = 50
+    # Per-pattern and aggregate DOMAIN-REGEX time budgets: a single
+    # catastrophic pattern is bounded by the per-pattern timeout,
+    # but hundreds of them (rules + classical provider entries)
+    # each burning that timeout would hang the test request.
+    MAX_REGEX_SECONDS = 0.1
+    MAX_REGEX_TOTAL_SECONDS = 1.0
+    MAX_PROVIDER_BYTES = 16 * 1024 * 1024
+    MAX_PROVIDER_ENTRIES = 200_000
+    DEFAULT_FILE_ROOT = "/etc/openclash"
+    PROVIDER_EXTENSIONS = %w[.yaml .yml .list .txt .mrs].freeze
+
+    # Rule types whose verdict needs core/provider/runtime data.
+    UNKNOWN_REASONS = {
+      "GEOIP" => "needs GeoIP database",
+      "GEOSITE" => "needs GeoSite database",
+      "SRC-IP-CIDR" => "needs source IP",
+      "SRC-PORT" => "needs source port",
+      "PROCESS-NAME" => "needs process context",
+      "PROCESS-PATH" => "needs process context",
+      "PROCESS-NAME-REGEX" => "needs process context",
+      "PROCESS-PATH-REGEX" => "needs process context",
+      "UID" => "needs uid context",
+      "IN-TYPE" => "needs inbound context",
+      "IN-USER" => "needs inbound context",
+      "IN-NAME" => "needs inbound context",
+      "AND" => "logical rule not evaluated locally",
+      "OR" => "logical rule not evaluated locally",
+      "NOT" => "logical rule not evaluated locally"
+    }.freeze
+
+    Entry = Struct.new(
+      :index, :type, :payload, :target, :options, :enabled, :text, :note,
+      keyword_init: true
+    ) do
+      def to_h
+        {
+          "index" => index,
+          "type" => type,
+          "payload" => payload,
+          "target" => target,
+          "options" => options,
+          "enabled" => enabled,
+          "text" => text
+        }
+      end
+    end
+
+    # Build from rendered rules-file text. Rendering first (instead of
+    # walking the draft hash) keeps managed rules, unmanaged lines
+    # (GEOIP/MATCH/AND/... the editor does not model) and disabled
+    # rules in exactly the order apply would write them.
+    def self.from_text(rules_text, providers: [], file_root: DEFAULT_FILE_ROOT)
+      entries = ast_entries(rules_text.to_s) || line_entries(rules_text.to_s)
+      new(entries, providers: providers, file_root: file_root)
+    end
+
+    # Entries from the YAML AST: the top-level `rules` sequence's
+    # scalar items, merged with disabled-rule comments inside the
+    # section by line number. Line scanning alone was hijackable by
+    # scalar content: an inline provider's block-scalar payload
+    # containing an indented "rules:" line (followed by "- DOMAIN,
+    # evil,DIRECT") started a fake rules section before the real
+    # one, and the tester reported the payload text as live rules.
+    # AST items are exactly what Mihomo would read, block scalars
+    # and flow sequences included. Returns nil when the AST shape
+    # is unavailable so the caller can fall back to line scanning.
+    def self.ast_entries(text)
+      stream = Psych.parse_stream(text)
+      documents = stream.children
+      return nil unless documents.length == 1
+
+      root = documents.first.root
+      return nil unless root.is_a?(Psych::Nodes::Mapping)
+
+      rules_key = nil
+      rules_value = nil
+      section_end = text.lines.length
+      root.children.each_slice(2) do |key_node, value_node|
+        next unless key_node.is_a?(Psych::Nodes::Scalar)
+
+        if key_node.value == "rules" && rules_key.nil?
+          rules_key = key_node
+          rules_value = value_node
+        elsif rules_key && key_node.start_line > rules_key.start_line
+          section_end = [section_end, key_node.start_line].min
+        end
+      end
+      return nil if rules_key.nil?
+
+      anchors = {}
+      protected_lines = {}
+      collect_anchors_and_protected(root, anchors, protected_lines)
+
+      items = [] # [line, enabled, decoded_text]
+      if rules_value.is_a?(Psych::Nodes::Sequence)
+        rules_value.children.each do |child|
+          scalar = child.is_a?(Psych::Nodes::Alias) ? anchors[child.anchor] : child
+          next unless scalar.is_a?(Psych::Nodes::Scalar)
+
+          items << [child.start_line, true, scalar.value.to_s]
+        end
+      elsif rules_value.is_a?(Psych::Nodes::Alias)
+        anchored = anchors[rules_value.anchor]
+        return nil unless anchored.is_a?(Psych::Nodes::Sequence)
+
+        anchored.children.each do |child|
+          scalar = child.is_a?(Psych::Nodes::Alias) ? anchors[child.anchor] : child
+          next unless scalar.is_a?(Psych::Nodes::Scalar)
+
+          items << [child.start_line, true, scalar.value.to_s]
+        end
+      elsif rules_value.nil? ||
+            (rules_value.is_a?(Psych::Nodes::Scalar) &&
+             rules_value.value.to_s.empty?)
+        # `rules:` with only disabled-rule comments below it.
+        nil
+      else
+        return nil
+      end
+
+      text.lines.each_with_index do |line, index|
+        next unless index > rules_key.start_line && index < section_end
+        next if protected_lines[index]
+
+        stripped = line.strip
+        next unless stripped.start_with?(FileEditor::DISABLED_PREFIX)
+
+        items << [index, false,
+                  stripped.delete_prefix(FileEditor::DISABLED_PREFIX)]
+      end
+
+      entries = []
+      items.sort_by.with_index { |(line, _enabled, _content), order| [line, order] }
+           .each do |_line, enabled, content|
+        entry = parse_entry(content, enabled, entries.length + 1,
+                            decoded: enabled)
+        entries << entry if entry
+      end
+      entries
+    rescue StandardError, SystemStackError
+      nil
+    end
+
+    # Anchor name -> node, plus source lines that are multiline
+    # scalar content (a disabled-rule comment inside a block scalar
+    # is payload text, not a disabled rule). Iterative walk.
+    def self.collect_anchors_and_protected(root, anchors, protected_lines)
+      stack = [root]
+      until stack.empty?
+        node = stack.pop
+        anchors[node.anchor] = node if node.anchor &&
+                                       !node.is_a?(Psych::Nodes::Alias)
+        if node.is_a?(Psych::Nodes::Scalar) && node.start_line < node.end_line
+          # Block scalars: end_line is the following token's line,
+          # not content. Quoted/plain: end_line is content.
+          last = if [Psych::Nodes::Scalar::LITERAL,
+                     Psych::Nodes::Scalar::FOLDED].include?(node.style)
+                   node.end_line - 1
+                 else
+                   node.end_line
+                 end
+          ((node.start_line + 1)..last).each do |line|
+            protected_lines[line] = true
+          end
+        end
+        children = node.respond_to?(:children) ? node.children : nil
+        children.each { |child| stack << child } if children
+      end
+    end
+
+    # Fallback for text the AST path cannot handle. The section
+    # header must sit at column 0 (a real top-level key always
+    # does; block-scalar content is indented), so payload text
+    # cannot start a fake section here either.
+    def self.line_entries(text)
+      entries = []
+      in_rules = false
+      text.each_line do |line|
+        stripped = line.strip
+        if line.match?(/\Arules:[ \t]*(#.*)?\z/)
+          in_rules = true
+          next
+        end
+        next unless in_rules
+        # A new top-level key ends the rules section.
+        break if line.match?(/\A[^\s#-]/) && stripped.include?(":")
+
+        enabled = true
+        content = nil
+        if stripped.start_with?(FileEditor::DISABLED_PREFIX)
+          enabled = false
+          content = stripped.delete_prefix(FileEditor::DISABLED_PREFIX)
+        elsif (match = stripped.match(/\A-\s+(.+)\z/))
+          content = match[1]
+        end
+        next if content.nil?
+
+        entry = parse_entry(content, enabled, entries.length + 1)
+        entries << entry if entry
+      end
+      entries
+    end
+
+    def self.parse_entry(content, enabled, index, decoded: false)
+      if decoded
+        # AST scalar value: already unquoted/unfolded, and a " #"
+        # inside it is rule text, not a comment.
+        text = content.to_s.strip
+        note = nil
+        decoded = text
+      else
+        text, note = split_comment(content.strip)
+        decoded = decode_scalar(text)
+      end
+      return nil if decoded.nil? || decoded.empty?
+
+      pieces = decoded.split(",", -1)
+      type = pieces[0].to_s.strip.upcase
+      return nil if type.empty?
+
+      if type == "MATCH"
+        payload = nil
+        target = pieces[1]
+        options = pieces[2..-1] || []
+      elsif type == "DOMAIN-REGEX" && pieces.length > 3
+        # A regex may contain commas; the target is the last field
+        # (options after a regex target are not modelled here).
+        payload = pieces[1..-2].join(",")
+        target = pieces[-1]
+        options = []
+      else
+        payload = pieces[1]
+        target = pieces[2]
+        options = pieces[3..-1] || []
+      end
+      options = options.map { |option| option.to_s.strip }.reject(&:empty?)
+      Entry.new(
+        index: index,
+        type: type,
+        payload: payload.nil? ? nil : payload.strip,
+        target: target.nil? ? nil : target.strip,
+        options: options,
+        enabled: enabled,
+        text: decoded,
+        note: note
+      )
+    end
+
+    def self.split_comment(content)
+      if content.start_with?("'", '"')
+        quoted = content.match(/\A('(?:[^']|'')*'|"(?:\\.|[^"\\])*")\s+#(.*)\z/)
+        return [quoted[1], quoted[2].strip] if quoted
+      elsif (comment = content.match(/\s+#(.*)\z/))
+        return [content.sub(/\s+#.*\z/, ""), comment[1].strip]
+      end
+      [content, nil]
+    end
+
+    def self.decode_scalar(text)
+      stripped = text.strip
+      if stripped.start_with?("'") && stripped.end_with?("'") && stripped.length >= 2
+        stripped[1...-1].gsub("''", "'")
+      elsif stripped.start_with?('"') && stripped.end_with?('"') && stripped.length >= 2
+        begin
+          JSON.parse(stripped)
+        rescue StandardError
+          nil
+        end
+      else
+        stripped
+      end
+    end
+
+    def initialize(entries, providers: [], file_root: DEFAULT_FILE_ROOT)
+      @entries = entries
+      @providers = {}
+      Array(providers).each do |provider|
+        next unless provider.is_a?(Hash)
+
+        name = provider["name"].to_s
+        @providers[name] = provider unless name.empty?
+      end
+      @file_root = file_root.to_s
+      @provider_cache = {}
+    end
+
+    def test(raw_input)
+      input = parse_input(raw_input)
+      @regex_deadline = monotonic_now + MAX_REGEX_TOTAL_SECONDS
+      unknowns = []
+      evaluated = 0
+      disabled_skipped = 0
+      matched = nil
+
+      @entries.each do |entry|
+        unless entry.enabled
+          disabled_skipped += 1
+          next
+        end
+        evaluated += 1
+        verdict, reason, extra = evaluate(entry, input)
+        case verdict
+        when :match
+          matched = entry.to_h.merge(extra || {})
+          break
+        when :unknown
+          unknowns << entry.to_h.merge("reason" => reason)
+        end
+      end
+
+      {
+        "input" => {
+          "raw" => raw_input.to_s.strip,
+          "host" => input[:host],
+          "kind" => input[:kind].to_s,
+          "port" => input[:port]
+        },
+        "matched" => matched,
+        "preceding_unknowns" => unknowns.first(MAX_UNKNOWNS_REPORTED),
+        "preceding_unknown_count" => unknowns.length,
+        "evaluated" => evaluated,
+        "disabled_skipped" => disabled_skipped,
+        "total_rules" => @entries.length
+      }
+    end
+
+    private
+
+    # "example.com", "example.com:443", "1.2.3.4", "1.2.3.4:53",
+    # "::1", "[::1]:443"; a pasted URL keeps only host[:port].
+    def parse_input(raw)
+      text = raw.to_s.strip
+      raise InvalidInput, "enter a domain or IP address" if text.empty?
+      if text.length > MAX_INPUT_LENGTH || text.match?(/[\s\x00-\x1f\x7f]/)
+        raise InvalidInput, "input contains spaces or control characters"
+      end
+
+      text = text.sub(%r{\A[a-z][a-z0-9+.-]*://}i, "")
+      text = text.split("/", 2).first.to_s
+      text = text.split("@", 2).last.to_s if text.include?("@")
+      raise InvalidInput, "enter a domain or IP address" if text.empty?
+
+      host = nil
+      port = nil
+      if text.start_with?("[")
+        match = text.match(/\A\[([^\]]+)\](?::(\d+))?\z/)
+        raise InvalidInput, "invalid bracketed IPv6 address" unless match
+
+        host = match[1]
+        port = match[2]
+      elsif text.count(":") >= 2
+        host = text # bare IPv6, no port possible
+      elsif text.include?(":")
+        host, port = text.split(":", 2)
+      else
+        host = text
+      end
+      port = parse_port(port) unless port.nil?
+      host = host.to_s.sub(/\.\z/, "")
+      raise InvalidInput, "enter a domain or IP address" if host.empty?
+
+      if ip_literal?(host)
+        {host: host.downcase, kind: host.include?(":") ? :ipv6 : :ipv4, port: port}
+      elsif host.match?(/\A[0-9.]+\z/)
+        raise InvalidInput, "\"#{host}\" is not a valid IPv4 address"
+      elsif valid_domain?(host)
+        {host: host.downcase, kind: :domain, port: port}
+      else
+        raise InvalidInput, "\"#{host}\" is not a valid domain or IP address"
+      end
+    end
+
+    def parse_port(value)
+      unless value.match?(/\A\d+\z/) && value.to_i.between?(1, 65_535)
+        raise InvalidInput, "port must be between 1 and 65535"
+      end
+
+      value.to_i
+    end
+
+    def ip_literal?(host)
+      return false unless host.include?(":") || host.match?(/\A\d+\.\d+\.\d+\.\d+\z/)
+
+      IPAddr.new(host)
+      true
+    rescue StandardError
+      false
+    end
+
+    def valid_domain?(host)
+      return false if host.length > 253
+
+      host.split(".", -1).all? do |label|
+        label.length.between?(1, 63) &&
+          label.match?(/\A[\p{L}\p{N}](?:[\p{L}\p{N}-]*[\p{L}\p{N}])?\z/)
+      end
+    end
+
+    # Returns [:match|:no|:unknown, reason_or_nil, extra_or_nil].
+    def evaluate(entry, input, depth = 0)
+      host = input[:host]
+      payload = entry.payload.to_s
+      case entry.type
+      when "MATCH"
+        [:match, nil]
+      when "DOMAIN"
+        [host == payload.downcase.sub(/\.\z/, "") ? :match : :no, nil]
+      when "DOMAIN-SUFFIX"
+        suffix = payload.downcase.sub(/\A\+\./, "").sub(/\A\./, "").sub(/\.\z/, "")
+        matched = !suffix.empty? &&
+                  (host == suffix || host.end_with?(".#{suffix}"))
+        [matched ? :match : :no, nil]
+      when "DOMAIN-KEYWORD"
+        [!payload.empty? && host.include?(payload.downcase) ? :match : :no, nil]
+      when "DOMAIN-REGEX"
+        regex_match(payload, host)
+      when "IP-CIDR", "IP-CIDR6"
+        cidr_match(entry, input)
+      when "DST-PORT"
+        port_match(payload, input[:port])
+      when "RULE-SET"
+        if depth.positive?
+          [:unknown, "nested RULE-SET not evaluated locally"]
+        else
+          rule_set_match(entry, input)
+        end
+      else
+        reason = UNKNOWN_REASONS[entry.type] || "rule type not evaluated locally"
+        [:unknown, reason]
+      end
+    end
+
+    def monotonic_now
+      Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    rescue StandardError
+      Time.now.to_f
+    end
+
+    # Aggregate budget across every DOMAIN-REGEX evaluated in one
+    # test() call, classical provider entries included: each pattern
+    # gets at most MAX_REGEX_SECONDS and never past the shared
+    # deadline. Past the deadline the verdict is unknown, not a
+    # guessed no -- a later definite match still reports these as
+    # preceding unknowns.
+    def regex_match(pattern, host)
+      deadline = @regex_deadline || (monotonic_now + MAX_REGEX_TOTAL_SECONDS)
+      remaining = deadline - monotonic_now
+      if remaining <= 0
+        return [:unknown, "regular expression time budget exceeded"]
+      end
+
+      timeout = [MAX_REGEX_SECONDS, remaining].min
+      regex = begin
+        Regexp.new(pattern, Regexp::IGNORECASE, timeout: timeout)
+      rescue ArgumentError, TypeError
+        # Older Ruby without the timeout keyword: no per-pattern
+        # bound exists there, but the aggregate deadline still
+        # stops further patterns after a slow one returns.
+        Regexp.new(pattern, Regexp::IGNORECASE)
+      end
+      [regex.match?(host) ? :match : :no, nil]
+    rescue RegexpError => error
+      if defined?(Regexp::TimeoutError) && error.is_a?(Regexp::TimeoutError)
+        [:unknown, "regular expression timed out"]
+      else
+        [:unknown, "invalid regular expression"]
+      end
+    end
+
+    def cidr_match(entry, input)
+      if input[:kind] == :domain
+        # The core resolves the domain unless no-resolve is set; a
+        # no-resolve IP rule can never match a domain query.
+        return [:no, nil] if entry.options.include?("no-resolve")
+
+        return [:unknown, "needs DNS resolution"]
+      end
+      network = IPAddr.new(entry.payload.to_s)
+      [network.include?(IPAddr.new(input[:host])) ? :match : :no, nil]
+    rescue StandardError
+      [:unknown, "invalid CIDR payload"]
+    end
+
+    def port_match(payload, port)
+      return [:unknown, "no destination port given"] if port.nil?
+
+      matched = payload.split("/").any? do |part|
+        if (range = part.match(/\A(\d+)-(\d+)\z/))
+          port.between?(range[1].to_i, range[2].to_i)
+        elsif part.match?(/\A\d+\z/)
+          port == part.to_i
+        else
+          false
+        end
+      end
+      [matched ? :match : :no, nil]
+    end
+
+    # --- RULE-SET local evaluation ---------------------------------
+
+    def rule_set_match(entry, input)
+      name = entry.payload.to_s.strip
+      provider = @providers[name]
+      return [:unknown, "rule provider \"#{name}\" is not defined"] unless provider
+
+      behavior = provider["behavior"].to_s.strip.downcase
+      unless %w[domain ipcidr classical].include?(behavior)
+        return [:unknown, "rule provider \"#{name}\" has unsupported behavior"]
+      end
+      if behavior == "ipcidr" && input[:kind] == :domain
+        return [:no, nil] if entry.options.include?("no-resolve")
+
+        return [:unknown, "needs DNS resolution"]
+      end
+
+      loaded = load_provider(name, provider)
+      return [:unknown, loaded[:error]] if loaded[:error]
+
+      verdict, detail = evaluate_provider_entries(behavior, loaded, input)
+      case verdict
+      when :match
+        [:match, nil, {"provider" => name, "provider_entry" => detail}]
+      when :unknown
+        [:unknown, detail]
+      else
+        if loaded[:truncated]
+          [:unknown, "rule provider \"#{name}\" entry limit exceeded"]
+        else
+          [:no, nil]
+        end
+      end
+    end
+
+    # Returns {entries:, truncated:} or {error: reason}. Cached per
+    # provider name so repeated RULE-SET rules read the file once.
+    def load_provider(name, provider)
+      @provider_cache[name] ||= begin
+        format = provider_format(provider)
+        if format == "mrs"
+          {error: "mrs binary provider cannot be evaluated locally"}
+        elsif provider["type"].to_s == "inline"
+          entries_result(Array(provider["payload"]).map(&:to_s))
+        else
+          load_provider_file(name, provider, format)
+        end
+      end
+    end
+
+    def provider_format(provider)
+      format = provider["format"].to_s.strip.downcase
+      return format unless format.empty?
+
+      ext = File.extname(provider["path"].to_s).downcase
+      return "mrs" if ext == ".mrs"
+      return "text" if %w[.list .txt].include?(ext)
+
+      "yaml"
+    end
+
+    def entries_result(entries)
+      cleaned = entries.map { |e| e.to_s.strip }
+                       .reject { |e| e.empty? || e.start_with?("#") }
+      {
+        entries: cleaned.first(MAX_PROVIDER_ENTRIES),
+        truncated: cleaned.length > MAX_PROVIDER_ENTRIES
+      }
+    end
+
+    def load_provider_file(name, provider, format)
+      candidate, allowed_dir, error = resolve_provider_path(name, provider)
+      return {error: error} if error
+
+      # Symlink safety, same approach as ProviderTester#test_file:
+      # the real path must stay inside the directory the provider
+      # was configured under (default rule_provider/). allowed_dir
+      # is anchored at realpath(file_root) plus the configured
+      # relative directory and is deliberately NOT realpath'd
+      # itself: realpath'ing a symlinked provider directory would
+      # bless wherever the link points, which is the escape.
+      begin
+        real_path = File.realpath(candidate)
+      rescue SystemCallError
+        return {error: "rule provider file not found: #{File.basename(candidate)}"}
+      end
+      prefix = allowed_dir.end_with?("/") ? allowed_dir : "#{allowed_dir}/"
+      unless real_path.start_with?(prefix)
+        return {error: "rule provider file path is not allowed"}
+      end
+      return {error: "rule provider file is not a regular file"} unless File.file?(real_path)
+      if File.size(real_path) > MAX_PROVIDER_BYTES
+        return {error: "rule provider file exceeds the size limit"}
+      end
+
+      content = File.binread(real_path, MAX_PROVIDER_BYTES + 1)
+      if content.bytesize > MAX_PROVIDER_BYTES
+        return {error: "rule provider file exceeds the size limit"}
+      end
+      content = content.force_encoding(Encoding::UTF_8)
+      return {error: "rule provider file is not valid UTF-8"} unless content.valid_encoding?
+
+      if format == "text"
+        entries_result(content.lines)
+      elsif format == "yaml"
+        # AST fidelity: Psych defaults would read payload entries
+        # yes/on as boolean true, Mihomo reads them as strings.
+        parsed = FileEditor.load_yaml(content)
+        payload = parsed.is_a?(Hash) ? parsed["payload"] : nil
+        return {error: "rule provider file has no payload list"} unless payload.is_a?(Array)
+
+        entries_result(payload.map(&:to_s))
+      else
+        {error: "rule provider format \"#{format}\" cannot be evaluated locally"}
+      end
+    rescue StandardError
+      {error: "rule provider file could not be parsed"}
+    end
+
+    # Returns [candidate_path, allowed_dir, error_or_nil].
+    def resolve_provider_path(name, provider)
+      configured = provider["path"].to_s.strip
+      root = File.expand_path(@file_root)
+      if configured.empty?
+        if name.include?("/") || name.include?("\\") || name.include?("..")
+          return [nil, nil, "rule provider name cannot be used as a file name"]
+        end
+
+        dir = File.join(root, "rule_provider")
+        extensions = provider_format(provider) == "mrs" ? [".mrs"] : PROVIDER_EXTENSIONS
+        found = extensions.map { |ext| File.join(dir, "#{name}#{ext}") }
+                          .find { |path| File.exist?(path) }
+        return [found, anchored_dir(root, "rule_provider"), nil] if found
+
+        return [File.join(dir, "#{name}.yaml"),
+                anchored_dir(root, "rule_provider"),
+                "rule provider file not found: #{name}.yaml"]
+      end
+
+      # Map the on-router absolute prefix onto the (injectable) file
+      # root, like ProviderTester; relative paths resolve under it.
+      relative =
+        if configured.start_with?("/etc/openclash/")
+          configured.delete_prefix("/etc/openclash/")
+        elsif configured.start_with?("./")
+          configured.delete_prefix("./")
+        elsif configured.start_with?("/")
+          return [nil, nil, "rule provider file path is not allowed"]
+        else
+          configured
+        end
+      candidate = File.expand_path(File.join(root, relative))
+      unless candidate.start_with?("#{root}/")
+        return [nil, nil, "rule provider file path is not allowed"]
+      end
+
+      candidate_dir = File.dirname(candidate)
+      relative_dir =
+        if candidate_dir == root
+          "."
+        else
+          candidate_dir[(root.length + 1)..-1]
+        end
+      [candidate, anchored_dir(root, relative_dir), nil]
+    end
+
+    # The directory a provider file's real path must stay inside:
+    # realpath(file_root) (the root itself may sit under a symlinked
+    # /tmp) joined with the configured relative directory, without
+    # resolving symlinks in that relative part.
+    def anchored_dir(root, relative_dir)
+      real_root =
+        begin
+          File.realpath(root)
+        rescue SystemCallError
+          File.expand_path(root)
+        end
+      return real_root if relative_dir.nil? || relative_dir.empty? ||
+                          relative_dir == "."
+
+      File.join(real_root, relative_dir)
+    end
+
+    def evaluate_provider_entries(behavior, loaded, input)
+      entries = loaded[:entries]
+      case behavior
+      when "domain"
+        return [:no, nil] if input[:kind] != :domain
+
+        index = loaded[:domain_index] ||= build_domain_index(entries)
+        hit = domain_index_lookup(index, input[:host])
+        hit ? [:match, hit] : [:no, nil]
+      when "ipcidr"
+        networks = loaded[:networks] ||= entries.map do |entry|
+          begin
+            [IPAddr.new(entry), entry]
+          rescue StandardError
+            nil
+          end
+        end.compact
+        address = IPAddr.new(input[:host])
+        hit = networks.find { |network, _entry| network.include?(address) }
+        hit ? [:match, hit[1]] : [:no, nil]
+      when "classical"
+        unknown_reason = nil
+        entries.each_with_index do |line, idx|
+          sub = self.class.parse_entry(line.sub(/\A-\s+/, ""), true, idx + 1)
+          next unless sub
+
+          verdict, reason, = evaluate(sub, input, 1)
+          return [:match, line] if verdict == :match
+
+          unknown_reason ||= reason if verdict == :unknown
+        end
+        unknown_reason ? [:unknown, unknown_reason] : [:no, nil]
+      end
+    end
+
+    # Keys: "exact:<domain>", "suffix:<domain>" (+. apex+subdomains),
+    # "sub:<domain>" (. subdomains only). Values: original entry.
+    def build_domain_index(entries)
+      index = {}
+      entries.each do |entry|
+        value = entry.downcase.sub(/\.\z/, "")
+        key =
+          if value.start_with?("+.")
+            "suffix:#{value[2..-1]}"
+          elsif value.start_with?("*.")
+            "sub:#{value[2..-1]}"
+          elsif value.start_with?(".")
+            "sub:#{value[1..-1]}"
+          else
+            "exact:#{value}"
+          end
+        index[key] ||= entry
+      end
+      index
+    end
+
+    def domain_index_lookup(index, host)
+      return index["exact:#{host}"] if index.key?("exact:#{host}")
+      return index["suffix:#{host}"] if index.key?("suffix:#{host}")
+
+      labels = host.split(".")
+      (1...labels.length).each do |i|
+        parent = labels[i..-1].join(".")
+        return index["suffix:#{parent}"] if index.key?("suffix:#{parent}")
+        return index["sub:#{parent}"] if index.key?("sub:#{parent}")
+      end
+      nil
+    end
+  end
+end

@@ -1,0 +1,68 @@
+#!/usr/bin/env ruby
+
+require "json"
+require "webrick"
+
+ready_path = ENV.fetch("FAKE_CONTROLLER_READY")
+provider_statuses = ENV.fetch("FAKE_PROVIDER_STATUSES", ENV.fetch("FAKE_PROVIDER_STATUS", "204"))
+  .split(",")
+  .map(&:to_i)
+provider_status_index = 0
+health_status = ENV.fetch("FAKE_HEALTH_STATUS", "200").to_i
+health_fail_first = ENV.fetch("FAKE_HEALTH_FAIL_FIRST", "0").to_i
+health_ok_first = ENV.fetch("FAKE_HEALTH_OK_FIRST", "0").to_i
+health_fail_after = ENV["FAKE_HEALTH_FAIL_AFTER"]&.to_i
+health_fail_count = ENV.fetch("FAKE_HEALTH_FAIL_COUNT", "0").to_i
+health_requests = 0
+groups = JSON.parse(ENV.fetch("FAKE_GROUPS", '["DIRECT","REJECT","Proxy"]'))
+
+server = WEBrick::HTTPServer.new(
+  Port: 0,
+  BindAddress: "127.0.0.1",
+  Logger: WEBrick::Log.new(File::NULL),
+  AccessLog: []
+)
+
+server.mount_proc("/version") do |_request, response|
+  health_requests += 1
+  status = if health_requests <= health_ok_first
+             200
+           elsif health_fail_after && health_requests > health_fail_after &&
+                 health_requests <= health_fail_after + health_fail_count
+             503
+           elsif health_requests <= health_fail_first
+             503
+           else
+             health_status
+           end
+  response.status = status
+  response.body = status == 200 ? "ok" : "unavailable"
+end
+
+server.mount_proc("/proxies") do |_request, response|
+  response.status = health_status
+  response["Content-Type"] = "application/json"
+  response.body = JSON.generate(
+    "proxies" => groups.each_with_object({}) do |name, result|
+      result[name] = { "name" => name, "type" => "Selector" }
+    end
+  )
+end
+
+server.mount_proc("/providers/rules") do |request, response|
+  if request.request_method == "PUT"
+    status_index = [provider_status_index, provider_statuses.length - 1].min
+    response.status = provider_statuses[status_index]
+    provider_status_index += 1
+  else
+    response.status = 200
+  end
+  response.body = ""
+end
+
+ready_temp = "#{ready_path}.tmp.#{Process.pid}"
+File.write(ready_temp, JSON.generate("port" => server.config[:Port]))
+File.rename(ready_temp, ready_path)
+trap("TERM") { server.shutdown }
+trap("INT") { server.shutdown }
+server.start

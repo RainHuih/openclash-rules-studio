@@ -1,0 +1,31 @@
+<%+header%>
+
+<link rel="stylesheet" href="<%=resource%>/openclash-rules-studio/style.css?v=0.1.1-r19.28">
+<meta name="csrf-token" content="<%=token%>">
+
+<div
+  id="rules-studio"
+  class="rules-studio"
+  data-api="<%=url('admin/services/openclash/rules-studio/api')%>"
+  data-token="<%=token%>"
+>
+  <header class="rs-header">
+    <div class="rs-brand">
+      <span class="rs-brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h13M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg></span>
+      <div class="rs-brand-text">
+        <h2>OpenClash Rules Studio</h2>
+        <p id="rs-status">Loading rule workspace…</p>
+      </div>
+    </div>
+    <div class="rs-header-side">
+      <div class="rs-stats" id="rs-stats" aria-label="Workspace summary"></div>
+      <span class="rs-draft-status" id="rs-draft-status" data-state="loading"><span class="rs-draft-dot" aria-hidden="true"></span><span id="rs-draft-label">Loading</span></span>
+      <div class="rs-header-actions" id="rs-header-actions"></div>
+    </div>
+  </header>
+  <div id="rs-error" class="rs-alert rs-alert-error" hidden></div>
+  <main id="rs-content" aria-live="polite"></main>
+</div>
+
+<script type="module" src="<%=resource%>/openclash-rules-studio/app.js?v=0.1.1-r19.28"></script>
+<%+footer%>

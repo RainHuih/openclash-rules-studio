@@ -1,0 +1,215 @@
+#!/bin/sh
+set -eu
+
+host=${1:-192.168.1.1}
+root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+base="http://${host}/cgi-bin/luci/admin/services/openclash/rules-studio"
+work=$(mktemp -d "${TMPDIR:-/tmp}/rules-studio-smoke.XXXXXX")
+cookies="$work/cookies"
+page="$work/page.html"
+
+cleanup() {
+  rm -rf "$work"
+}
+trap cleanup EXIT HUP INT TERM
+
+ROUTER_PASSWORD=$(security find-generic-password -s openclash-rules-studio-router -a "root@${host}" -w)
+export ROUTER_PASSWORD
+
+http_code() {
+  output=$1
+  shift
+  curl -sS -o "$output" -w '%{http_code}' "$@"
+}
+
+login_and_load_page() {
+  curl -sS -c "$cookies" -o /dev/null \
+    --data-urlencode 'luci_username=root' \
+    --data-urlencode "luci_password=$ROUTER_PASSWORD" \
+    "http://${host}/cgi-bin/luci/"
+  curl -sS -b "$cookies" -c "$cookies" "$base" -o "$page"
+  grep -Fq 'data-token=' "$page"
+  grep -Fq 'data-api=' "$page"
+  token=$(sed -n 's/.*data-token="\([^"]*\)".*/\1/p' "$page" | head -1)
+  [ "${#token}" -eq 32 ]
+}
+
+api_get() {
+  curl -sS -b "$cookies" \
+    -H 'Accept: application/json' \
+    -H 'X-Requested-With: XMLHttpRequest' \
+    "$base/api/$1?token=$token"
+}
+
+api_post() {
+  action=$1
+  payload=$2
+  curl -sS -b "$cookies" \
+    -H 'Content-Type: application/json' \
+    -H 'X-Requested-With: XMLHttpRequest' \
+    --data-binary "@$payload" \
+    "$base/api/$action?token=$token"
+}
+
+wait_for_apply() {
+  expected=$1
+  attempt=0
+  while [ "$attempt" -lt 30 ]; do
+    api_get apply-status > "$work/status.json"
+    state=$(ruby -rjson -e 'print JSON.parse(File.read(ARGV[0])).dig("data", "state")' "$work/status.json")
+    case "$state" in
+      success|rolled_back|failed) break ;;
+    esac
+    attempt=$((attempt + 1))
+    sleep 2
+  done
+  ruby -rjson -e '
+    data = JSON.parse(File.read(ARGV[0])).fetch("data")
+    expected = ARGV[1]
+    abort data.inspect unless data["state"] == expected
+    puts data["state"]
+  ' "$work/status.json" "$expected"
+}
+
+remote_hashes() {
+  "$root/scripts/router-ssh" "$host" \
+    'sha256sum /etc/openclash/custom/openclash_custom_rules.list /etc/openclash/custom/openclash_custom_fake_filter.list'
+}
+
+without_spawn_noise() {
+  sed -n '/^[0-9a-f][0-9a-f]*  /p'
+}
+
+unauth_code=$(http_code "$work/unauth.json" "$base/api/state")
+[ "$unauth_code" = "403" ] || {
+  echo "unauthenticated API returned $unauth_code" >&2
+  exit 1
+}
+
+login_and_load_page
+
+bad_csrf=$(
+  curl -sS -o "$work/bad-csrf.json" -w '%{http_code}' \
+    -b "$cookies" \
+    -H 'Content-Type: application/json' \
+    -H 'X-Requested-With: XMLHttpRequest' \
+    --data '{}' \
+    "$base/api/save-draft?token=invalid"
+)
+[ "$bad_csrf" = "403" ] || {
+  echo "invalid CSRF token returned $bad_csrf" >&2
+  exit 1
+}
+
+dd if=/dev/zero of="$work/large.json" bs=1048577 count=1 2>/dev/null
+large_code=$(http_code "$work/large-response.json" \
+  -b "$cookies" \
+  -H 'Content-Type: application/json' \
+  -H 'X-Requested-With: XMLHttpRequest' \
+  --data-binary "@$work/large.json" \
+  "$base/api/save-draft?token=$token")
+case "$large_code" in
+  413) ;;
+  500)
+    grep -Eqi 'POST data exceeds maximum|request body exceeds 1 MiB' "$work/large-response.json" || {
+      echo "oversized request failed without a size-limit diagnostic" >&2
+      exit 1
+    }
+    ;;
+  *)
+    echo "oversized request returned $large_code" >&2
+    exit 1
+    ;;
+esac
+
+api_get state > "$work/state.json"
+ruby -rjson -e 'abort unless JSON.parse(File.read(ARGV[0]))["ok"]' "$work/state.json"
+
+printf '{}' > "$work/empty.json"
+api_get state > "$work/state.json"
+ruby -rjson -e '
+  state = JSON.parse(File.read(ARGV[0]))
+  abort state.inspect unless state["ok"]
+  revision = state.dig("data", "draft", "revision")
+  File.write(ARGV[1], JSON.generate({"revision" => revision}))
+' "$work/state.json" "$work/discard-request.json"
+api_post discard-draft "$work/discard-request.json" > "$work/discard.json"
+api_get state > "$work/state.json"
+ruby -rjson -e '
+  state = JSON.parse(File.read(ARGV[0]))
+  abort state.inspect unless state["ok"]
+  draft = state.dig("data", "draft")
+  File.write(ARGV[1], JSON.generate({
+    "revision" => nil,
+    "base_digest" => state.dig("data", "digest"),
+    "draft" => draft
+  }))
+' "$work/state.json" "$work/save.json"
+api_post save-draft "$work/save.json" > "$work/save-response.json"
+ruby -rjson -e 'abort unless JSON.parse(File.read(ARGV[0]))["ok"]' "$work/save-response.json"
+
+api_post validate "$work/empty.json" > "$work/validate.json"
+ruby -rjson -e '
+  response = JSON.parse(File.read(ARGV[0]))
+  abort response.inspect unless response["ok"] && response.dig("data", "valid")
+' "$work/validate.json"
+api_post preview "$work/empty.json" > "$work/preview.json"
+ruby -rjson -e '
+  response = JSON.parse(File.read(ARGV[0]))
+  abort response.inspect unless response["ok"]
+  abort unless response.dig("data", "diff", "unified").to_s.include?("--- before")
+' "$work/preview.json"
+
+api_post apply "$work/empty.json" > "$work/apply-start.json"
+ruby -rjson -e '
+  response = JSON.parse(File.read(ARGV[0]))
+  abort response.inspect unless response["ok"] && response.dig("data", "state") == "applying"
+' "$work/apply-start.json"
+wait_for_apply success >/dev/null
+
+# Build a candidate the core must reject (invalid CIDR) from the live
+# baseline. Validation passes it, candidate core-test rejects it before any
+# production file is written, so apply must report failed (not rolled_back)
+# and leave both files untouched without restarting OpenClash.
+api_get state > "$work/state.json"
+ruby -rjson -e '
+  state = JSON.parse(File.read(ARGV[0]))
+  draft = state.dig("data", "draft")
+  draft["rules"] = [{
+    "id" => "smoke-invalid-cidr",
+    "enabled" => true,
+    "type" => "IP-CIDR",
+    "payload" => "999.0.0.0/8",
+    "target" => "DIRECT",
+    "options" => [],
+    "note" => ""
+  }] + Array(draft["rules"])
+  File.write(ARGV[1], JSON.generate({
+    "revision" => draft["revision"],
+    "base_digest" => state.dig("data", "digest"),
+    "draft" => draft
+  }))
+' "$work/state.json" "$work/invalid-save.json"
+api_post save-draft "$work/invalid-save.json" > "$work/invalid-save-response.json"
+ruby -rjson -e 'abort unless JSON.parse(File.read(ARGV[0]))["ok"]' "$work/invalid-save-response.json"
+remote_hashes | without_spawn_noise > "$work/hashes-before-rollback.txt"
+api_post apply "$work/empty.json" > "$work/apply-start.json"
+wait_for_apply failed >/dev/null
+remote_hashes | without_spawn_noise > "$work/hashes-after-rollback.txt"
+[ "$(wc -l < "$work/hashes-before-rollback.txt" | tr -d ' ')" -eq 2 ] || {
+  echo "did not capture both pre-rollback file hashes" >&2
+  exit 1
+}
+[ "$(wc -l < "$work/hashes-after-rollback.txt" | tr -d ' ')" -eq 2 ] || {
+  echo "did not capture both post-rollback file hashes" >&2
+  exit 1
+}
+cut -d' ' -f1 "$work/hashes-before-rollback.txt" > "$work/hashes-before-rollback-values.txt"
+cut -d' ' -f1 "$work/hashes-after-rollback.txt" > "$work/hashes-after-rollback-values.txt"
+cmp "$work/hashes-before-rollback-values.txt" "$work/hashes-after-rollback-values.txt"
+
+"$root/scripts/router-scp" "$host" "$root/tests/integration/test_apply_and_rollback.sh" /tmp/rules-studio-apply-test.sh
+"$root/scripts/router-scp" "$host" "$root/tests/integration/test_openclash_regressions.sh" /tmp/rules-studio-regression-test.sh
+"$root/scripts/router-ssh" "$host" 'sh /tmp/rules-studio-apply-test.sh /tmp/rules-studio-integration && sh /tmp/rules-studio-regression-test.sh'
+
+echo "router smoke test: ok"

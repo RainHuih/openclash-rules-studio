@@ -1,0 +1,45 @@
+#!/bin/sh
+set -eu
+
+if [ "$#" -lt 2 ]; then
+  echo "usage: $0 <host> <remote-command>" >&2
+  exit 64
+fi
+
+host=$1
+shift
+remote_command=$*
+router_user=${ROUTER_USER:-root}
+keychain_service=${ROUTER_KEYCHAIN_SERVICE:-openclash-rules-studio-router}
+keychain_account="${router_user}@${host}"
+
+# Prefer key auth when available (ssh-copy-id root@<host> once);
+# fall back to the keychain-password expect flow below.
+if ssh -o BatchMode=yes -o ConnectTimeout=3 -o StrictHostKeyChecking=accept-new "$router_user@$host" true 2>/dev/null; then
+  exec ssh -o StrictHostKeyChecking=accept-new "$router_user@$host" "$remote_command"
+fi
+
+command -v expect >/dev/null 2>&1 || {
+  echo "expect is required for keychain-backed SSH" >&2
+  exit 69
+}
+
+ROUTER_PASSWORD=$(security find-generic-password -s "$keychain_service" -a "$keychain_account" -w)
+export ROUTER_PASSWORD ROUTER_USER="$router_user" ROUTER_HOST="$host" REMOTE_COMMAND="$remote_command"
+
+expect - <<'EOF'
+set timeout 240
+set password $env(ROUTER_PASSWORD)
+set host $env(ROUTER_HOST)
+set user $env(ROUTER_USER)
+set remote $env(REMOTE_COMMAND)
+log_user 1
+spawn ssh -o StrictHostKeyChecking=accept-new -o PubkeyAuthentication=no -o PreferredAuthentications=password "$user@$host" $remote
+expect {
+  -re {(?i)password:} { send -- "$password\r"; exp_continue }
+  eof {}
+  timeout { exit 124 }
+}
+catch wait result
+exit [lindex $result 3]
+EOF

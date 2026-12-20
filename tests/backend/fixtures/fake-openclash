@@ -1,0 +1,21 @@
+#!/usr/bin/env ruby
+
+require "fileutils"
+
+state_dir = ENV.fetch("FAKE_OPENCLASH_STATE")
+FileUtils.mkdir_p(state_dir)
+count_path = File.join(state_dir, "restart-count")
+
+case ARGV[0]
+when "core-test"
+  File.write(File.join(state_dir, "core-safe-paths"), ENV["SAFE_PATHS"].to_s)
+  exit ENV.fetch("CORE_EXIT", "0").to_i
+when "restart"
+  count = File.exist?(count_path) ? File.read(count_path).to_i : 0
+  count += 1
+  File.write(count_path, count.to_s)
+  exit 1 if ENV["RESTART_FAIL_FIRST"] == "1" && count == 1
+  exit ENV.fetch("RESTART_EXIT", "0").to_i
+else
+  exit 64
+end

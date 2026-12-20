@@ -1,0 +1,5 @@
+# fake filter fixture
+*.local
+guzzoni.apple.com
+## keep this comment
+gspe1-ssl.ls.apple.com

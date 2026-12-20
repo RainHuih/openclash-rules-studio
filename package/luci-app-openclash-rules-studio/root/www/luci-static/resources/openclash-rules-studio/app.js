@@ -1,6 +1,6 @@
-import { request } from "./api.js?v=0.1.1-r19.28";
-import { createInitialState, draftNeedsSave, duplicateProviderName, hasUnsavedWork, isDraftEditAction, reduce } from "./state.js?v=0.1.1-r19.28";
-import { renderRulesWorkspace, ruleTypeOptions, targetOptions } from "./rules.js?v=0.1.1-r19.28";
+import { request } from "./api.js?v=0.1.1-r20";
+import { createInitialState, draftNeedsSave, duplicateProviderName, hasUnsavedWork, isDraftEditAction, reduce } from "./state.js?v=0.1.1-r20";
+import { renderRulesWorkspace, ruleTypeOptions, targetOptions } from "./rules.js?v=0.1.1-r20";
 import {
   buildRuleListPath,
   findRuleListConflict,
@@ -10,8 +10,8 @@ import {
   providerFormatOptions,
   providerTypeOptions,
   renderProvidersWorkspace
-} from "./providers.js?v=0.1.1-r19.28";
-import { renderFiltersWorkspace } from "./filters.js?v=0.1.1-r19.28";
+} from "./providers.js?v=0.1.1-r20";
+import { renderFiltersWorkspace } from "./filters.js?v=0.1.1-r20";
 import {
   createLibraryProvider,
   defaultLibraryDownloadProxy,
@@ -21,7 +21,7 @@ import {
   libraryVariants,
   renderLibraryWorkspace,
   suggestLibraryTarget
-} from "./library.js?v=0.1.1-r19.28";
+} from "./library.js?v=0.1.1-r20";
 import {
   applyRequestBody,
   canApply,
@@ -35,10 +35,10 @@ import {
   renderApplyReview,
   reviewState,
   syncReviewWithDraft
-} from "./review.js?v=0.1.1-r19.28";
-import { WORKSPACE_TABS, shouldLoadLibrary } from "./tabs.js?v=0.1.1-r19.28";
-import { renderAboutWorkspace } from "./about.js?v=0.1.1-r19.28";
-import { normalizeTestResult, renderTesterWorkspace } from "./tester.js?v=0.1.1-r19.28";
+} from "./review.js?v=0.1.1-r20";
+import { WORKSPACE_TABS, shouldLoadLibrary } from "./tabs.js?v=0.1.1-r20";
+import { renderAboutWorkspace } from "./about.js?v=0.1.1-r20";
+import { normalizeTestResult, renderTesterWorkspace } from "./tester.js?v=0.1.1-r20";
 
 const root = document.getElementById("rules-studio");
 const content = document.getElementById("rs-content");

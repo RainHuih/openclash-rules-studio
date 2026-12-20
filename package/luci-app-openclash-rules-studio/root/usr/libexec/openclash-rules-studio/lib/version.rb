@@ -1,7 +1,7 @@
 module OpenclashRulesStudio
   # Keep in sync with PKG_VERSION/PKG_RELEASE in the package Makefile
   # and the ?v= cache strings in the frontend.
-  VERSION = "0.1.1-r19"
+  VERSION = "0.1.1-r20"
   REPOSITORY = "RainHuih/openclash-rules-studio"
 
   module_function

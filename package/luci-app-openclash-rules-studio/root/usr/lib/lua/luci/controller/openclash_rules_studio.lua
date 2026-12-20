@@ -30,6 +30,7 @@ function index()
 	entry({"admin", "services", "openclash", "rules-studio", "api", "library"}, call("action_library")).leaf = true
 	entry({"admin", "services", "openclash", "rules-studio", "api", "about"}, call("action_about")).leaf = true
 	entry({"admin", "services", "openclash", "rules-studio", "api", "check-update"}, post("action_check_update")).leaf = true
+	entry({"admin", "services", "openclash", "rules-studio", "api", "self-update"}, post("action_self_update")).leaf = true
 	entry({"admin", "services", "openclash", "rules-studio", "api", "apply-status"}, call("action_apply_status")).leaf = true
 	entry({"admin", "services", "openclash", "rules-studio", "api", "save-draft"}, post("action_save_draft")).leaf = true
 	entry({"admin", "services", "openclash", "rules-studio", "api", "discard-draft"}, post("action_discard_draft")).leaf = true
@@ -305,6 +306,11 @@ end
 function action_check_update()
 	local payload = read_json_body()
 	if payload then call_core("check-update", payload) end
+end
+
+function action_self_update()
+	local payload = read_json_body()
+	if payload then call_core("self-update", payload) end
 end
 
 function action_library()

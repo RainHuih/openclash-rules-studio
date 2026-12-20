@@ -20,6 +20,27 @@ export function updateStatusText(result) {
   return result.message || "Update check unavailable";
 }
 
+// Pure view-state for the one-click update controls, kept DOM-free
+// so button visibility/labels are unit-testable.
+export function selfUpdateView(about) {
+  const available = about.update?.status === "update_available";
+  const result = about.updateResult || null;
+  return {
+    showButton: available && !result,
+    buttonDisabled: Boolean(about.updating || about.checking),
+    buttonLabel: about.updating ? "Updating…" : "Update now",
+    confirming: Boolean(about.confirmingUpdate) && available && !about.updating,
+    latest: available ? about.update.latest : null,
+    current: about.update?.current || null,
+    resultText: !result
+      ? (about.updating ? "Downloading and installing the update…" : "")
+      : result.ok
+        ? `Updated to ${result.to}. Reload the page to use the new version.`
+        : `Update failed: ${result.message}`,
+    showReload: Boolean(result?.ok)
+  };
+}
+
 export function renderAboutWorkspace(about, handlers) {
   const root = document.createElement("section");
   root.className = "rs-workspace";
@@ -47,6 +68,7 @@ export function renderAboutWorkspace(about, handlers) {
       <button class="cbi-button cbi-button-apply" type="button" data-check-update>Check for updates</button>
     </div>
     <p class="rs-form-status" data-update-status></p>
+    <p class="rs-form-status" data-self-update-status></p>
     <div class="rs-about-list"></div>
   `;
 
@@ -85,7 +107,57 @@ export function renderAboutWorkspace(about, handlers) {
   });
 
   const button = root.querySelector("[data-check-update]");
-  button.disabled = about.checking;
+  button.disabled = about.checking || about.updating;
   button.addEventListener("click", handlers.checkUpdate);
+
+  const view = selfUpdateView(about);
+  const selfStatus = root.querySelector("[data-self-update-status]");
+  selfStatus.textContent = view.resultText;
+  if (view.showButton) {
+    const updateButton = document.createElement("button");
+    updateButton.className = "cbi-button cbi-button-apply";
+    updateButton.type = "button";
+    updateButton.dataset.updateNow = "";
+    updateButton.textContent = view.buttonLabel;
+    updateButton.disabled = view.buttonDisabled;
+    updateButton.addEventListener("click", handlers.requestUpdate);
+    selfStatus.appendChild(document.createTextNode(" "));
+    selfStatus.appendChild(updateButton);
+  }
+  if (view.showReload) {
+    const reloadButton = document.createElement("button");
+    reloadButton.className = "cbi-button cbi-button-apply";
+    reloadButton.type = "button";
+    reloadButton.dataset.reloadPage = "";
+    reloadButton.textContent = "Reload page";
+    reloadButton.addEventListener("click", handlers.reloadPage);
+    selfStatus.appendChild(document.createTextNode(" "));
+    selfStatus.appendChild(reloadButton);
+  }
+  if (view.confirming) {
+    const dialog = document.createElement("dialog");
+    dialog.className = "rs-dialog";
+    dialog.innerHTML = `
+      <div class="rs-dialog-form">
+        <header class="rs-dialog-header"><h3>Update Rules Studio?</h3></header>
+        <div class="rs-dialog-body">
+          <p data-confirm-text></p>
+        </div>
+        <footer class="rs-dialog-actions">
+          <button type="button" data-confirm-cancel class="cbi-button">Cancel</button>
+          <button type="button" data-confirm-update class="cbi-button cbi-button-apply">Download and install</button>
+        </footer>
+      </div>
+    `;
+    dialog.querySelector("[data-confirm-text]").textContent =
+      `Version ${view.latest} will be downloaded from GitHub, verified, ` +
+      `and installed over ${view.current}. The page needs a reload afterwards.`;
+    dialog.querySelector("[data-confirm-cancel]")
+      .addEventListener("click", handlers.cancelUpdate);
+    dialog.querySelector("[data-confirm-update]")
+      .addEventListener("click", handlers.confirmUpdate);
+    root.appendChild(dialog);
+    if (typeof dialog.showModal === "function") dialog.showModal();
+  }
   return root;
 }

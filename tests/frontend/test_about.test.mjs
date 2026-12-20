@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { safeHttpsUrl, updateStatusText } from "../../package/luci-app-openclash-rules-studio/root/www/luci-static/resources/openclash-rules-studio/about.js";
+import { safeHttpsUrl, selfUpdateView, updateStatusText } from "../../package/luci-app-openclash-rules-studio/root/www/luci-static/resources/openclash-rules-studio/about.js";
 
 test("update status text covers all states", () => {
   assert.equal(updateStatusText(null), "");
@@ -26,4 +26,36 @@ test("safeHttpsUrl only allows https release links", () => {
   ]) {
     assert.equal(safeHttpsUrl(bad), null, String(bad));
   }
+});
+
+test("selfUpdateView button states", () => {
+  const available = { update: { status: "update_available", latest: "0.1.1-r21", current: "0.1.1-r20" } };
+  let view = selfUpdateView(available);
+  assert.equal(view.showButton, true);
+  assert.equal(view.buttonLabel, "Update now");
+  assert.equal(view.buttonDisabled, false);
+  assert.equal(view.confirming, false);
+
+  view = selfUpdateView({ ...available, confirmingUpdate: true });
+  assert.equal(view.confirming, true);
+  assert.equal(view.latest, "0.1.1-r21");
+
+  view = selfUpdateView({ ...available, updating: true, confirmingUpdate: true });
+  assert.equal(view.buttonLabel, "Updating…");
+  assert.equal(view.buttonDisabled, true);
+  assert.equal(view.confirming, false);
+  assert.match(view.resultText, /Downloading/);
+
+  view = selfUpdateView({ ...available, updateResult: { ok: true, from: "0.1.1-r20", to: "0.1.1-r21" } });
+  assert.equal(view.showButton, false);
+  assert.equal(view.showReload, true);
+  assert.match(view.resultText, /Updated to 0\.1\.1-r21/);
+
+  view = selfUpdateView({ ...available, updateResult: { ok: false, message: "checksum_mismatch" } });
+  assert.equal(view.showReload, false);
+  assert.match(view.resultText, /Update failed/);
+
+  view = selfUpdateView({ update: { status: "up_to_date", current: "0.1.1-r20" } });
+  assert.equal(view.showButton, false);
+  assert.equal(selfUpdateView({}).showButton, false);
 });

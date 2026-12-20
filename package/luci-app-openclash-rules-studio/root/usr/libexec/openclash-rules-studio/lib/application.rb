@@ -8,6 +8,7 @@ require_relative "library_catalog"
 require_relative "mihomo_client"
 require_relative "provider_tester"
 require_relative "rule_tester"
+require_relative "self_updater"
 require_relative "redactor"
 require_relative "validator"
 require_relative "version"
@@ -119,6 +120,14 @@ module OpenclashRulesStudio
         "current" => VERSION,
         "message" => "update check failed: #{error.class.name}: #{error.message}"
       }
+    end
+
+    # One-click self-update. Takes no client input: SelfUpdater
+    # re-derives the latest release from the hardcoded repository.
+    def self_update
+      SelfUpdater.new(
+        lock_path: File.join(STATE_DIR, "self-update.lock")
+      ).update
     end
 
     def save_draft(payload)

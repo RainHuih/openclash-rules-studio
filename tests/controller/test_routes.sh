@@ -13,7 +13,7 @@ view="package/luci-app-openclash-rules-studio/root/usr/lib/lua/luci/view/opencla
   exit 1
 }
 
-for action in state library save-draft discard-draft validate preview test-provider test-rule apply apply-status; do
+for action in state library about check-update self-update save-draft discard-draft validate preview test-provider test-rule apply apply-status; do
   grep -Fq "action_${action//-/_}" "$controller" || {
     echo "missing route handler: $action"
     exit 1
@@ -38,6 +38,10 @@ if grep -Fq '"nohup"' "$controller"; then
   echo "controller must not depend on the missing iStoreOS nohup command"
   exit 1
 fi
+grep -Fq '"api", "self-update"}, post("action_self_update")' "$controller" || {
+  echo "self-update must be a POST route (CSRF guard via read_json_body)"
+  exit 1
+}
 grep -Fq 'start_apply(payload)' "$controller" || {
   echo "controller must run apply pre-checks synchronously through the core"
   exit 1

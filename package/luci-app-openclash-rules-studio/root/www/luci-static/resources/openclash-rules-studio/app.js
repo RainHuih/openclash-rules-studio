@@ -1,6 +1,6 @@
-import { request } from "./api.js?v=0.1.1-r20";
-import { createInitialState, draftNeedsSave, duplicateProviderName, hasUnsavedWork, isDraftEditAction, reduce } from "./state.js?v=0.1.1-r20";
-import { renderRulesWorkspace, ruleTypeOptions, targetOptions } from "./rules.js?v=0.1.1-r20";
+import { request } from "./api.js?v=0.1.1-r20.1";
+import { createInitialState, draftNeedsSave, duplicateProviderName, hasUnsavedWork, isDraftEditAction, reduce } from "./state.js?v=0.1.1-r20.1";
+import { renderRulesWorkspace, ruleTypeOptions, targetOptions } from "./rules.js?v=0.1.1-r20.1";
 import {
   buildRuleListPath,
   findRuleListConflict,
@@ -10,8 +10,8 @@ import {
   providerFormatOptions,
   providerTypeOptions,
   renderProvidersWorkspace
-} from "./providers.js?v=0.1.1-r20";
-import { renderFiltersWorkspace } from "./filters.js?v=0.1.1-r20";
+} from "./providers.js?v=0.1.1-r20.1";
+import { renderFiltersWorkspace } from "./filters.js?v=0.1.1-r20.1";
 import {
   createLibraryProvider,
   defaultLibraryDownloadProxy,
@@ -21,7 +21,7 @@ import {
   libraryVariants,
   renderLibraryWorkspace,
   suggestLibraryTarget
-} from "./library.js?v=0.1.1-r20";
+} from "./library.js?v=0.1.1-r20.1";
 import {
   applyRequestBody,
   canApply,
@@ -35,10 +35,10 @@ import {
   renderApplyReview,
   reviewState,
   syncReviewWithDraft
-} from "./review.js?v=0.1.1-r20";
-import { WORKSPACE_TABS, shouldLoadLibrary } from "./tabs.js?v=0.1.1-r20";
-import { renderAboutWorkspace } from "./about.js?v=0.1.1-r20";
-import { normalizeTestResult, renderTesterWorkspace } from "./tester.js?v=0.1.1-r20";
+} from "./review.js?v=0.1.1-r20.1";
+import { WORKSPACE_TABS, shouldLoadLibrary } from "./tabs.js?v=0.1.1-r20.1";
+import { renderAboutWorkspace } from "./about.js?v=0.1.1-r20.1";
+import { normalizeTestResult, renderTesterWorkspace } from "./tester.js?v=0.1.1-r20.1";
 
 const root = document.getElementById("rules-studio");
 const content = document.getElementById("rs-content");
@@ -113,7 +113,7 @@ let libraryRequestId = 0;
 // Validate/preview generation gate: a response computed from an
 // older draft must not overwrite newer review state.
 const reviewGate = createRequestGate();
-let aboutView = { info: null, update: null, checking: false };
+let aboutView = { info: null, update: null, checking: false, confirmingUpdate: false, updating: false, updateResult: null };
 let testerView = { query: "", testing: false, result: null, error: null };
 let applyButton = null;
 let discardButton = null;
@@ -295,7 +295,7 @@ function aboutHandlers() {
   return {
     checkUpdate: async () => {
       if (aboutView.checking) return;
-      aboutView = { ...aboutView, checking: true, update: null };
+      aboutView = { ...aboutView, checking: true, update: null, confirmingUpdate: false, updateResult: null };
       render();
       try {
         const response = await request("check-update", {}, { base: apiBase, token });
@@ -308,7 +308,37 @@ function aboutHandlers() {
         };
       }
       render();
-    }
+    },
+    requestUpdate: () => {
+      if (aboutView.updating) return;
+      aboutView = { ...aboutView, confirmingUpdate: true };
+      render();
+    },
+    cancelUpdate: () => {
+      aboutView = { ...aboutView, confirmingUpdate: false };
+      render();
+    },
+    confirmUpdate: async () => {
+      if (aboutView.updating) return;
+      aboutView = { ...aboutView, confirmingUpdate: false, updating: true, updateResult: null };
+      render();
+      try {
+        const response = await request("self-update", {}, { base: apiBase, token });
+        aboutView = {
+          ...aboutView,
+          updating: false,
+          updateResult: { ok: true, from: response.data.from, to: response.data.to }
+        };
+      } catch (error) {
+        aboutView = {
+          ...aboutView,
+          updating: false,
+          updateResult: { ok: false, message: describeError(error) }
+        };
+      }
+      render();
+    },
+    reloadPage: () => window.location.reload()
   };
 }
 

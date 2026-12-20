@@ -9,6 +9,7 @@ require_relative "rule_tester"
 require_relative "diff_builder"
 require_relative "candidate_builder"
 require_relative "apply_manager"
+require_relative "self_updater"
 require_relative "application"
 
 module OpenclashRulesStudio
@@ -22,6 +23,7 @@ module OpenclashRulesStudio
            when "state" then application.state
            when "about" then application.about
            when "check-update" then application.check_update
+           when "self-update" then application.self_update
            when "save-draft" then application.save_draft(payload)
            when "discard-draft" then application.discard_draft(payload)
            when "validate" then application.validate(payload)

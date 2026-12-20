@@ -1,7 +1,7 @@
 import {
   buildRuleListPath,
   findRuleListConflict
-} from "./providers.js?v=0.1.1-r20.1";
+} from "./providers.js?v=0.1.1-r21";
 
 export const LIBRARY_PAGE_SIZE = 20;
 export const LIBRARY_LAYOUT = "single-column";

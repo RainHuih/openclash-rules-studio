@@ -76,7 +76,7 @@ module OpenclashRulesStudio
       "ok" => false,
       "error" => {
         "code" => "core_failed",
-        "message" => Redactor.text(error.class.name)
+        "message" => Redactor.text(error.class.name || "AnonymousError")
       }
     }
   rescue SystemStackError, NoMemoryError => error
@@ -88,7 +88,7 @@ module OpenclashRulesStudio
       "ok" => false,
       "error" => {
         "code" => "core_failed",
-        "message" => Redactor.text(error.class.name)
+        "message" => Redactor.text(error.class.name || "AnonymousError")
       }
     }
   end

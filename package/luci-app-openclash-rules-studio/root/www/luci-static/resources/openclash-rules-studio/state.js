@@ -1,5 +1,5 @@
-import { normalizeFilters } from "./filters.js?v=0.1.1-r21.3";
-import { resolveRulePosition } from "./providers.js?v=0.1.1-r21.3";
+import { normalizeFilters } from "./filters.js?v=0.1.1-r21.4";
+import { resolveRulePosition } from "./providers.js?v=0.1.1-r21.4";
 
 function clone(value) {
   return JSON.parse(JSON.stringify(value));

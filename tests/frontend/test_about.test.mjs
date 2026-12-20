@@ -101,3 +101,142 @@ test("selfUpdateView tolerates missing fields in every update outcome", () => {
     assert.ok(!view.resultText.includes("undefined"), view.resultText);
   }
 });
+
+// Minimal DOM stub: just enough for renderAboutWorkspace, whose
+// real bug was timing (showModal before the caller appended the
+// detached root), so the stub models connectedness faithfully --
+// showModal throws InvalidStateError while disconnected, exactly
+// like Chrome.
+class FakeElement {
+  constructor(tag) {
+    this.tagName = tag.toUpperCase();
+    this.children = [];
+    this.attributes = {};
+    this.dataset = {};
+    this.listeners = {};
+    this.className = "";
+    this.disabled = false;
+    this.open = false;
+    this.focused = false;
+    this._connected = false;
+    this._text = "";
+  }
+  get isConnected() { return this._connected; }
+  set textContent(value) { this._text = String(value); }
+  get textContent() { return this._text; }
+  set innerHTML(html) {
+    this.children = [];
+    for (const match of String(html).matchAll(/<([a-zA-Z][\w-]*)((?:\s+[\w-]+(?:="[^"]*")?)*)\s*>/g)) {
+      const element = new FakeElement(match[1]);
+      for (const attr of match[2].matchAll(/([\w-]+)(?:="([^"]*)")?/g)) {
+        element.attributes[attr[1]] = attr[2] ?? "";
+        if (attr[1] === "class") element.className = attr[2] ?? "";
+      }
+      this.appendChild(element);
+    }
+  }
+  get innerHTML() { return ""; }
+  setAttribute(name, value) {
+    this.attributes[name] = String(value);
+    if (name === "open") this.open = true;
+  }
+  getAttribute(name) { return this.attributes[name] ?? null; }
+  appendChild(child) {
+    this.children.push(child);
+    if (child instanceof FakeElement) child.setConnected(this._connected);
+    return child;
+  }
+  append(...nodes) { nodes.forEach((node) => this.appendChild(node)); }
+  setConnected(value) {
+    this._connected = value;
+    this.children.forEach((child) => {
+      if (child instanceof FakeElement) child.setConnected(value);
+    });
+  }
+  matches(selector) {
+    if (selector.startsWith(".")) return this.className.split(/\s+/).includes(selector.slice(1));
+    const attr = selector.match(/^\[([\w-]+)\]$/);
+    if (attr) return attr[1] in this.attributes || attr[1].replace(/^data-/, "") in this.dataset;
+    return this.tagName === selector.toUpperCase();
+  }
+  querySelector(selector) {
+    for (const child of this.children) {
+      if (!(child instanceof FakeElement)) continue;
+      if (child.matches(selector)) return child;
+      const found = child.querySelector(selector);
+      if (found) return found;
+    }
+    return null;
+  }
+  addEventListener(type, listener) {
+    (this.listeners[type] ||= []).push(listener);
+  }
+  dispatch(type) {
+    (this.listeners[type] || []).forEach((listener) => listener({ type, preventDefault() {} }));
+  }
+  focus() { this.focused = true; }
+  showModal() {
+    if (!this.isConnected) {
+      const error = new Error("not connected");
+      error.name = "InvalidStateError";
+      throw error;
+    }
+    this.open = true;
+  }
+  close() { this.open = false; }
+}
+
+test("renderAboutWorkspace confirm dialog opens after append, Esc syncs state", async () => {
+  const { renderAboutWorkspace } = await import(
+    "../../package/luci-app-openclash-rules-studio/root/www/luci-static/resources/openclash-rules-studio/about.js"
+  );
+  const previousDocument = globalThis.document;
+  globalThis.document = {
+    createElement: (tag) => new FakeElement(tag),
+    createTextNode: (text) => ({ textContent: text })
+  };
+  try {
+    const calls = [];
+    const handlers = {
+      checkUpdate: () => calls.push("check"),
+      requestUpdate: () => calls.push("request"),
+      cancelUpdate: () => calls.push("cancel"),
+      confirmUpdate: () => calls.push("confirm"),
+      reloadPage: () => calls.push("reload")
+    };
+    const about = {
+      info: null,
+      update: { status: "update_available", latest: "0.1.1-r22", current: "0.1.1-r21" },
+      confirmingUpdate: true
+    };
+
+    // Caller pattern in app.js: build detached, append synchronously.
+    const root = renderAboutWorkspace(about, handlers);
+    const dialog = root.querySelector("dialog");
+    assert.ok(dialog, "confirm dialog rendered");
+    assert.equal(dialog.open, false, "not opened while detached");
+    const container = new FakeElement("div");
+    container.setConnected(true);
+    container.appendChild(root);
+    await Promise.resolve();
+    assert.equal(dialog.open, true, "opened once connected");
+    assert.equal(dialog.querySelector("[data-confirm-cancel]").focused, true);
+
+    // Esc: native "cancel" event must sync confirmingUpdate via
+    // cancelUpdate, or the next render resurrects the dialog.
+    dialog.dispatch("cancel");
+    assert.deepEqual(calls, ["cancel"]);
+
+    // Late append (after the first microtask): bounded retry must
+    // still open it instead of silently never showing.
+    const lateRoot = renderAboutWorkspace(about, handlers);
+    const lateDialog = lateRoot.querySelector("dialog");
+    await new Promise((resolve) => setTimeout(resolve, 35));
+    assert.equal(lateDialog.open, false);
+    container.appendChild(lateRoot);
+    await new Promise((resolve) => setTimeout(resolve, 35));
+    assert.equal(lateDialog.open, true, "retry opened after late append");
+  } finally {
+    globalThis.document = previousDocument;
+  }
+});

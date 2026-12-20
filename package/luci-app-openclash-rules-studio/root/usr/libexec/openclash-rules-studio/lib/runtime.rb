@@ -467,6 +467,16 @@ unless defined?(URI)
         @fragment = fragment
       end
 
+      # Real URI::Generic#userinfo: "user" or "user:password",
+      # nil when absent. SelfUpdater rejects credentialed URLs
+      # through this; the shim originally lacked it (and HTTPS),
+      # so validate_url! crashed on the trimmed router Ruby.
+      def userinfo
+        return nil unless @user
+
+        @password ? "#{@user}:#{@password}" : @user
+      end
+
       def to_s
         host_part = @host.include?(":") && !@host.start_with?("[") ? "[#{@host}]" : @host
         authority = +""
@@ -486,6 +496,10 @@ unless defined?(URI)
       end
     end
 
+    # Real URI.parse returns URI::HTTPS (< URI::HTTP) for https
+    # URLs; mirror that so is_a?(URI::HTTPS) checks work.
+    class HTTPS < HTTP; end
+
     module_function
 
     def parse(value)
@@ -501,7 +515,7 @@ unless defined?(URI)
       if match[:userinfo]
         user, password = match[:userinfo].split(":", 2)
       end
-      HTTP.new(
+      (scheme == "https" ? HTTPS : HTTP).new(
         scheme,
         host,
         (match[:port] || (scheme == "https" ? 443 : 80)).to_i,

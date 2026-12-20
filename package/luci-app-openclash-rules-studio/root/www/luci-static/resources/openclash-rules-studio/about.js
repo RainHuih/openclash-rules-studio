@@ -48,7 +48,7 @@ export function selfUpdateView(about) {
 // until the dialog is connected.
 export function openDialogWhenConnected(dialog, focusTarget) {
   const open = () => {
-    if (!dialog.isConnected || dialog.open) return;
+    if (!dialog.isConnected || dialog.open) return false;
     if (typeof dialog.showModal === "function") {
       try {
         dialog.showModal();
@@ -59,9 +59,22 @@ export function openDialogWhenConnected(dialog, focusTarget) {
       dialog.setAttribute("open", "");
     }
     focusTarget?.focus();
+    return true;
   };
-  if (dialog.isConnected) open();
-  else queueMicrotask(open);
+  if (open()) return;
+  // Contract: the caller appends the rendered root synchronously
+  // (app.js render() does), so the first microtask normally finds
+  // the dialog connected. Retry briefly anyway: if a future
+  // caller appends after an await/frame, a single microtask check
+  // would silently never open the dialog. Bounded (~1s) so a
+  // discarded render does not poll forever.
+  let attempts = 0;
+  const retry = () => {
+    if (open() || dialog.open) return;
+    attempts += 1;
+    if (attempts < 100) setTimeout(retry, 10);
+  };
+  queueMicrotask(retry);
 }
 
 export function renderAboutWorkspace(about, handlers) {
@@ -179,6 +192,10 @@ export function renderAboutWorkspace(about, handlers) {
       `and installed over ${view.current}. The page needs a reload afterwards.`;
     dialog.querySelector("[data-confirm-cancel]")
       .addEventListener("click", handlers.cancelUpdate);
+    // Esc fires "cancel" and closes the dialog natively without
+    // going through the Cancel button; sync confirmingUpdate or
+    // the next render would resurrect the confirm dialog.
+    dialog.addEventListener("cancel", handlers.cancelUpdate);
     dialog.querySelector("[data-confirm-update]")
       .addEventListener("click", handlers.confirmUpdate);
     root.appendChild(dialog);

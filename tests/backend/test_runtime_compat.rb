@@ -244,16 +244,149 @@ class TrimmedRubyLoadTest < Minitest::Test
   # those libraries, LoadError (a ScriptError) escaped every rescue,
   # core.rb printed nothing, and the UI reported "rules core
   # returned invalid JSON" with 0 rules. Only runtime.rb may require
-  # stdlib (yaml, plus its guarded optional requires); indented
-  # requires inside begin/rescue LoadError guards are fine.
+  # stdlib (yaml, plus its guarded optional requires).
+  #
+  # The scanner must catch every spelling, not just column-0
+  # `require "x"`: require("x"), indented requires outside a
+  # begin/rescue LoadError guard, and Kernel.require. A require is
+  # guarded only when a `begin` shortly above it pairs with a
+  # `rescue LoadError` shortly below it (the date pattern in
+  # file_editor.rb/candidate_builder.rb).
+  REQUIRE_PATTERN = /(?:\bKernel\s*\.\s*)?\brequire\s*\(?\s*["']([^"']+)["']/
+
+  def unguarded_requires(source)
+    lines = source.lines
+    lines.each_with_index.filter_map do |line, index|
+      next if line.lstrip.start_with?("#")
+
+      match = line.match(REQUIRE_PATTERN)
+      next unless match
+
+      before = lines[[index - 3, 0].max...index] || []
+      after = lines[(index + 1)..(index + 3)] || []
+      guarded = before.any? { |l| l.match?(/\A\s*begin\s*(#.*)?\z/) } &&
+                after.any? { |l| l.match?(/\A\s*rescue\s+LoadError\b/) }
+      [index + 1, match[1]] unless guarded
+    end
+  end
+
+  def test_require_scanner_catches_all_spellings
+    assert_equal [[1, "time"]], unguarded_requires(%(require "time"\n))
+    assert_equal [[1, "json"]], unguarded_requires(%(require("json")\n))
+    assert_equal [[2, "net/http"]],
+                 unguarded_requires("def load_it\n  require \"net/http\"\nend\n")
+    assert_equal [[1, "uri"]], unguarded_requires(%(Kernel.require "uri"\n))
+    assert_equal [[1, "uri"]], unguarded_requires(%(Kernel.require("uri")\n))
+    # Guarded optional require and require_relative stay clean.
+    assert_empty unguarded_requires("begin\n  require \"date\"\nrescue LoadError\n  nil\nend\n")
+    assert_empty unguarded_requires(%(require_relative "runtime"\n))
+    assert_empty unguarded_requires(%(# require "time" in a comment\n))
+    # A begin/rescue that does not rescue LoadError is no guard:
+    # LoadError is a ScriptError and escapes StandardError rescues.
+    assert_equal [[2, "time"]],
+                 unguarded_requires("begin\n  require \"time\"\nrescue StandardError\n  nil\nend\n")
+  end
+
   def test_no_bare_stdlib_requires_outside_runtime
-    Dir[File.join(LIB_DIR, "*.rb")].each do |path|
+    # Recursive: a future lib/<subdir>/*.rb must not slip past.
+    Dir[File.join(LIB_DIR, "**", "*.rb")].each do |path|
       next if File.basename(path) == "runtime.rb"
 
-      File.readlines(path).each do |line|
-        refute_match(/\Arequire\s+["']/, line,
-                     "#{File.basename(path)}: #{line.strip}")
+      unguarded_requires(File.read(path)).each do |lineno, library|
+        flunk "#{path.sub("#{LIB_DIR}/", "")}:#{lineno} unguarded require #{library.inspect}"
       end
+    end
+  end
+
+  # Simulate the trimmed router Ruby for real: stdlib requires
+  # raise LoadError (instead of FORCE_COMPAT merely skipping
+  # them), constants start absent, and the full library must
+  # still load through runtime.rb's shims, answer a full state
+  # dispatch, and validate self-update download URLs (the
+  # URI::HTTPS/userinfo shim gap crashed validate_url! here).
+  def test_trimmed_ruby_loads_and_dispatches_with_stdlib_missing
+    script = <<~RUBY
+      STDLIB = %w[
+        digest fileutils json ipaddr net/http open3 openssl resolv
+        securerandom set tempfile time uri date
+      ].freeze
+      module Kernel
+        alias_method :rules_studio_orig_require, :require
+        def require(name)
+          if STDLIB.include?(name.to_s)
+            raise LoadError, "cannot load such file -- \#{name}"
+          end
+
+          rules_studio_orig_require(name)
+        end
+      end
+      %i[FileUtils JSON IPAddr Net Open3 Resolv SecureRandom Set Tempfile URI Digest].each do |name|
+        Object.send(:remove_const, name) if Object.const_defined?(name)
+      end
+      require #{File.join(LIB_DIR, "openclash_rules_studio").inspect}
+      include OpenclashRulesStudio
+
+      # URI shim contract SelfUpdater relies on.
+      https = URI.parse("https://github.com/example/releases/download/v1/pkg.apk")
+      raise "https class" unless https.is_a?(URI::HTTPS) && https.is_a?(URI::HTTP)
+      raise "https userinfo" unless https.userinfo.nil?
+      credentialed = URI.parse("https://user:pass@github.com/pkg.apk")
+      raise "userinfo" unless credentialed.userinfo == "user:pass"
+      http = URI.parse("http://github.com/pkg.apk")
+      raise "http class" if http.is_a?(URI::HTTPS)
+
+      updater = SelfUpdater.new(lock_path: "/tmp/rules-studio-test-update.lock")
+      updater.send(:validate_url!,
+                   "https://objects.githubusercontent.com/release-assets/pkg.apk")
+      [
+        "http://github.com/pkg.apk",
+        "https://user:pass@github.com/pkg.apk",
+        "https://evil.example.com/pkg.apk",
+        "https://github.com:8443/pkg.apk",
+        "not a url"
+      ].each do |bad|
+        begin
+          updater.send(:validate_url!, bad)
+          raise "accepted invalid update URL \#{bad}"
+        rescue Conflict => error
+          raise "wrong code \#{error.code}" unless error.code == "invalid_url"
+        end
+      end
+
+      # Full state dispatch against synthetic files.
+      dir = ENV.fetch("RULES_STUDIO_TEST_TMP")
+      File.write(File.join(dir, "rules.list"), <<~YAML)
+        rule-providers: {}
+        rules:
+          - DOMAIN-SUFFIX,example.com,DIRECT
+          - DOMAIN,www.example.com,DIRECT
+          - MATCH,DIRECT
+      YAML
+      File.write(File.join(dir, "filters.list"), "+.example.com\\n")
+      app_class = OpenclashRulesStudio::Application
+      {
+        "RULES_PATH" => File.join(dir, "rules.list"),
+        "FILTERS_PATH" => File.join(dir, "filters.list"),
+        "STATE_DIR" => dir
+      }.each do |name, value|
+        app_class.send(:remove_const, name)
+        app_class.const_set(name, value)
+      end
+      result = OpenclashRulesStudio.dispatch("state", {})
+      raise "state not ok: \#{result.inspect}" unless result["ok"]
+      rules = result["data"]["draft"]["rules"]
+      raise "state rules \#{rules.inspect}" unless rules.length == 2
+      raise "shadow warnings" unless result["data"]["shadow_warnings"].length == 1
+      generated = JSON.generate(result)
+      raise "state json" unless JSON.parse(generated)["ok"]
+      puts "trimmed-ruby-ok"
+    RUBY
+    Dir.mktmpdir("rules-studio-compat") do |dir|
+      stdout, stderr, status = Open3.capture3(
+        { "RULES_STUDIO_TEST_TMP" => dir }, RbConfig.ruby, "-e", script
+      )
+      assert status.success?, stderr
+      assert_includes stdout, "trimmed-ruby-ok"
     end
   end
 

@@ -207,13 +207,13 @@ test("special rule ids never enter a selector; autosave failure surfaces", () =>
   assert.match(app, /Your edits are still unsaved/);
 });
 
-test("cache strings are r21.3 in app imports and main.htm", () => {
-  assert.doesNotMatch(app, /r21\.[12]/);
-  assert.match(app, /r21\.3/);
-  assert.doesNotMatch(mainHtm, /r21\.[12]/);
-  assert.equal((mainHtm.match(/r21\.3/g) || []).length, 2);
+test("cache strings are r21.4 in app imports and main.htm", () => {
+  assert.doesNotMatch(app, /r21\.[123]/);
+  assert.match(app, /r21\.4/);
+  assert.doesNotMatch(mainHtm, /r21\.[123]/);
+  assert.equal((mainHtm.match(/r21\.4/g) || []).length, 2);
   // Every cache-busting ?v= in every frontend module and the view
-  // is r21.3; no r21.2 leftover anywhere in the shipped frontend.
+  // is r21.4; no older leftover anywhere in the shipped frontend.
   const resources = new URL(
     "../../package/luci-app-openclash-rules-studio/root/www/luci-static/resources/openclash-rules-studio/",
     import.meta.url
@@ -222,15 +222,15 @@ test("cache strings are r21.3 in app imports and main.htm", () => {
   for (const name of readdirSync(resources)) {
     if (!name.endsWith(".js")) continue;
     const source = readFileSync(new URL(name, resources), "utf8");
-    assert.doesNotMatch(source, /r21\.[12]/, name);
+    assert.doesNotMatch(source, /r21\.[123]/, name);
     for (const match of source.matchAll(/\?v=([^"']+)/g)) {
       cacheStrings += 1;
-      assert.equal(match[1], "0.1.1-r21.3", `${name}: ${match[0]}`);
+      assert.equal(match[1], "0.1.1-r21.4", `${name}: ${match[0]}`);
     }
   }
   assert.ok(cacheStrings >= 14, `only ${cacheStrings} cache strings`);
   for (const match of mainHtm.matchAll(/\?v=([^"']+)/g)) {
-    assert.equal(match[1], "0.1.1-r21.3");
+    assert.equal(match[1], "0.1.1-r21.4");
   }
 });
 

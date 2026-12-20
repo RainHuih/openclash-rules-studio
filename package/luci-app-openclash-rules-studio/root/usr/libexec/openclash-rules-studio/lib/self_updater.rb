@@ -202,9 +202,15 @@ module OpenclashRulesStudio
 
     def validate_url!(url)
       uri = URI.parse(url.to_s)
-      valid = uri.is_a?(URI::HTTPS) &&
+      # Scheme-based, not is_a?(URI::HTTPS): the trimmed-router URI
+      # shim historically had no HTTPS class/userinfo, and a
+      # NameError here would escape as an opaque core failure
+      # instead of a clean invalid_url. userinfo falls back to
+      # #user for the same reason.
+      userinfo = uri.respond_to?(:userinfo) ? uri.userinfo : uri.user
+      valid = uri.scheme.to_s.downcase == "https" &&
               ALLOWED_HOSTS.include?(uri.host.to_s.downcase) &&
-              uri.userinfo.nil? &&
+              userinfo.nil? &&
               (uri.port.nil? || uri.port == 443)
       return if valid
 

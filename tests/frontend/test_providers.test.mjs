@@ -262,3 +262,25 @@ test("provider header and rows share one grid; source truncates", () => {
   assert.match(css, /\.rs-provider-card \{[^}]*grid-template-columns: var\(--rs-provider-grid\)/);
   assert.match(css, /\.rs-provider-source \{[^}]*text-overflow: ellipsis/);
 });
+
+test("health is a subtitle inside the Source cell, not its own row", () => {
+  const html = renderProvider(provider(), { text: "Updated 2h ago · 5 entries", stale: false });
+  assert.match(html, /rs-provider-source-cell"><code class="rs-provider-source"[^<]*<\/code><span class="rs-provider-health">Updated 2h ago · 5 entries<\/span>/);
+  assert.doesNotMatch(html, /has-health/);
+  const stale = renderProvider(provider(), { text: "Not downloaded yet · Stale", stale: true });
+  assert.match(stale, /rs-provider-health is-stale/);
+  assert.doesNotMatch(renderProvider(provider()), /rs-provider-health/);
+});
+
+test("source renders as plain text without a boxed field", () => {
+  const css = readFileSync(
+    new URL(
+      "../../package/luci-app-openclash-rules-studio/root/www/luci-static/resources/openclash-rules-studio/style.css",
+      import.meta.url
+    ),
+    "utf8"
+  );
+  assert.match(css, /\.rules-studio \.rs-provider-source \{[^}]*border: 0;[^}]*background: transparent/);
+  assert.doesNotMatch(css, /has-health/);
+  assert.match(css, /\.rs-provider-card \{[^}]*align-items: center/);
+});

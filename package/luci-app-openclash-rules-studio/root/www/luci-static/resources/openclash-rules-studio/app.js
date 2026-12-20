@@ -1,5 +1,5 @@
-import { request } from "./api.js?v=0.1.1-r21.4";
-import { createInitialState, draftNeedsSave, duplicateProviderName, hasUnsavedWork, isDraftEditAction, reduce } from "./state.js?v=0.1.1-r21.4";
+import { request } from "./api.js?v=0.1.1-r21.5";
+import { createInitialState, draftNeedsSave, duplicateProviderName, hasUnsavedWork, isDraftEditAction, reduce } from "./state.js?v=0.1.1-r21.5";
 import {
   MAX_IMPORT_BYTES,
   batchDeleteConfirmMessage,
@@ -11,7 +11,7 @@ import {
   ruleSignature,
   ruleTypeOptions,
   targetOptions
-} from "./rules.js?v=0.1.1-r21.4";
+} from "./rules.js?v=0.1.1-r21.5";
 import {
   buildRuleListPath,
   findRuleListConflict,
@@ -21,8 +21,8 @@ import {
   providerFormatOptions,
   providerTypeOptions,
   renderProvidersWorkspace
-} from "./providers.js?v=0.1.1-r21.4";
-import { renderFiltersWorkspace } from "./filters.js?v=0.1.1-r21.4";
+} from "./providers.js?v=0.1.1-r21.5";
+import { renderFiltersWorkspace } from "./filters.js?v=0.1.1-r21.5";
 import {
   createLibraryProvider,
   defaultLibraryDownloadProxy,
@@ -32,7 +32,7 @@ import {
   libraryVariants,
   renderLibraryWorkspace,
   suggestLibraryTarget
-} from "./library.js?v=0.1.1-r21.4";
+} from "./library.js?v=0.1.1-r21.5";
 import {
   applyRequestBody,
   canApply,
@@ -46,11 +46,11 @@ import {
   renderApplyReview,
   reviewState,
   syncReviewWithDraft
-} from "./review.js?v=0.1.1-r21.4";
-import { WORKSPACE_TABS, nextTabIndex, shouldLoadLibrary } from "./tabs.js?v=0.1.1-r21.4";
-import { renderAboutWorkspace } from "./about.js?v=0.1.1-r21.4";
-import { normalizeTestResult, renderTesterWorkspace } from "./tester.js?v=0.1.1-r21.4";
-import { backupDiffSummary, formatBackupTime, renderBackupsWorkspace } from "./backups.js?v=0.1.1-r21.4";
+} from "./review.js?v=0.1.1-r21.5";
+import { WORKSPACE_TABS, nextTabIndex, shouldLoadLibrary } from "./tabs.js?v=0.1.1-r21.5";
+import { renderAboutWorkspace } from "./about.js?v=0.1.1-r21.5";
+import { normalizeTestResult, renderTesterWorkspace } from "./tester.js?v=0.1.1-r21.5";
+import { backupDiffSummary, formatBackupTime, renderBackupsWorkspace } from "./backups.js?v=0.1.1-r21.5";
 
 const root = document.getElementById("rules-studio");
 const content = document.getElementById("rs-content");

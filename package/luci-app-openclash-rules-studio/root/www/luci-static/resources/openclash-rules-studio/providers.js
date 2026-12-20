@@ -249,18 +249,24 @@ export function providerHealthByName(rows) {
   return byName;
 }
 
-export function renderProvider(provider) {
+export function renderProvider(provider, health = null) {
   // One cell per PROVIDER_COLUMNS entry (Actions is appended by the
   // workspace as the last cell) so rows align under the header.
+  // Health rides as a muted subtitle inside the Source cell instead
+  // of its own full-width grid row, so the card stays one compact
+  // row with every other cell vertically centered against it.
   const source = provider.type === "http"
     ? maskProviderUrl(provider.url || "")
     : provider.path || "Local / inline";
   const update = provider.interval ? `${provider.interval}s` : "No auto update";
+  const healthLine = health
+    ? `<span class="rs-provider-health${health.stale ? " is-stale" : ""}">${escapeHtml(health.text)}</span>`
+    : "";
   return `
     <article class="rs-provider-card" data-provider-id="${escapeHtml(provider.id || "")}">
       <strong class="rs-provider-name" title="${escapeHtml(provider.name || "(unnamed)")}">${escapeHtml(provider.name || "(unnamed)")}</strong>
       <span class="rs-provider-type"><span class="rs-badge rs-badge-${escapeHtml(String(provider.type || "other").toLowerCase())}">${escapeHtml(provider.type || "")}</span></span>
-      <code class="rs-provider-source" title="${escapeHtml(source)}">${escapeHtml(source)}</code>
+      <span class="rs-provider-source-cell"><code class="rs-provider-source" title="${escapeHtml(source)}">${escapeHtml(source)}</code>${healthLine}</span>
       <span class="rs-provider-behavior">${escapeHtml(provider.behavior || "—")}</span>
       <span class="rs-provider-interval">${escapeHtml(update)}</span>
     </article>
@@ -299,16 +305,9 @@ export function renderProvidersWorkspace(state, handlers) {
   const healthByName = providerHealthByName(state.providerHealth);
   state.draft.providers.forEach((provider) => {
     const wrapper = document.createElement("div");
-    wrapper.innerHTML = renderProvider(provider);
-    const card = wrapper.firstElementChild;
     const health = providerHealthLine(healthByName.get(provider.name));
-    if (health) {
-      const line = document.createElement("span");
-      line.className = `rs-provider-health${health.stale ? " is-stale" : ""}`;
-      line.textContent = health.text;
-      card.classList.add("has-health");
-      card.appendChild(line);
-    }
+    wrapper.innerHTML = renderProvider(provider, health);
+    const card = wrapper.firstElementChild;
     const actions = document.createElement("div");
     actions.className = "rs-row-actions rs-provider-actions";
     const testButton = actionButton("Test", "Test provider source", async () => {

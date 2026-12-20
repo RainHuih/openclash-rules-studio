@@ -1,0 +1,110 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # Snapshot pushes to this repo do not preserve executable bits, and
+      # the backend tests spawn the fake-* fixtures directly.
+      - name: Restore executable bits
+        run: >-
+          chmod +x scripts/* tests/backend/fixtures/fake-openclash
+          tests/backend/fixtures/fake-controller-server
+          tests/controller/test_routes.sh
+          tests/package/test_package_manifest.sh tests/integration/*.sh
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.2"
+          bundler-cache: true
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - name: Backend tests
+        run: bundle exec bash scripts/test-backend
+      - name: Backend tests (C locale)
+        run: LC_ALL=C bundle exec bash scripts/test-backend
+      - name: Frontend tests
+        run: bash scripts/test-frontend
+      - name: Controller routes
+        run: bash tests/controller/test_routes.sh
+      - name: Package manifest
+        run: bash tests/package/test_package_manifest.sh
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Read package version
+        id: version
+        run: |
+          makefile=package/luci-app-openclash-rules-studio/Makefile
+          version=$(sed -n 's/^PKG_VERSION:=//p' "$makefile" | head -n 1)
+          release=$(sed -n 's/^PKG_RELEASE:=//p' "$makefile" | head -n 1)
+          echo "version=v${version}-r${release}" >> "$GITHUB_OUTPUT"
+      - name: Fetch apk-tools (mkpkg)
+        run: |
+          # The payload is architecture independent and build-package only
+          # needs apk's mkpkg, so use Alpine's static apk-tools instead of
+          # downloading a full OpenWrt SDK.
+          base=https://dl-cdn.alpinelinux.org/alpine/v3.23/main/x86_64
+          curl -fsSL "$base/APKINDEX.tar.gz" -o /tmp/APKINDEX.tar.gz
+          tar -xzf /tmp/APKINDEX.tar.gz -C /tmp APKINDEX
+          apk_version=$(awk '/^P:apk-tools-static$/{found=1} found && /^V:/{print substr($0,3); exit}' /tmp/APKINDEX)
+          test -n "$apk_version"
+          curl -fsSL "$base/apk-tools-static-${apk_version}.apk" -o /tmp/apk-tools-static.apk
+          mkdir -p /tmp/sdk/staging_dir/host/bin /tmp/apk-static
+          tar -xzf /tmp/apk-tools-static.apk -C /tmp/apk-static sbin/apk.static
+          cp /tmp/apk-static/sbin/apk.static /tmp/sdk/staging_dir/host/bin/apk
+          chmod +x /tmp/sdk/staging_dir/host/bin/apk
+          touch /tmp/sdk/Makefile
+          /tmp/sdk/staging_dir/host/bin/apk --version
+      - name: Build APK and IPK packages
+        run: |
+          bash scripts/build-package /tmp/sdk apk
+          bash scripts/build-package /tmp/sdk ipk
+          ls -la dist/
+          cd dist && sha256sum -c ./*.sha256
+      # No upload-artifact: account artifact storage quota is easily hit
+      # by other projects, and the release step below runs in this same
+      # job, so dist/ never needs to leave the runner.
+      - name: Verify tag matches package version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          if [ "${{ github.ref_name }}" != "${{ steps.version.outputs.version }}" ]; then
+            echo "tag ${{ github.ref_name }} does not match package version ${{ steps.version.outputs.version }}" >&2
+            exit 1
+          fi
+      - name: Create GitHub release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -la dist/
+          if gh release view "${{ github.ref_name }}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "${{ github.ref_name }}" dist/* \
+              --repo "${{ github.repository }}" --clobber
+          else
+            gh release create "${{ github.ref_name }}" dist/* \
+              --repo "${{ github.repository }}" \
+              --verify-tag \
+              --title "OpenClash Rules Studio ${{ github.ref_name }}" \
+              --generate-notes
+          fi

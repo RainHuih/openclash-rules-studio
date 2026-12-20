@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { safeHttpsUrl, selfUpdateView, updateStatusText } from "../../package/luci-app-openclash-rules-studio/root/www/luci-static/resources/openclash-rules-studio/about.js";
+import { openDialogWhenConnected, safeHttpsUrl, selfUpdateView, updateStatusText } from "../../package/luci-app-openclash-rules-studio/root/www/luci-static/resources/openclash-rules-studio/about.js";
 
 test("update status text covers all states", () => {
   assert.equal(updateStatusText(null), "");
@@ -58,4 +58,46 @@ test("selfUpdateView button states", () => {
   view = selfUpdateView({ update: { status: "up_to_date", current: "0.1.1-r20" } });
   assert.equal(view.showButton, false);
   assert.equal(selfUpdateView({}).showButton, false);
+});
+
+test("update confirm dialog opens only once connected (blank About regression)", async () => {
+  // showModal() on a disconnected dialog throws InvalidStateError in
+  // browsers; renderAboutWorkspace builds a detached root, so opening
+  // must defer until the caller appends it.
+  let focused = false;
+  const dialog = {
+    isConnected: false,
+    open: false,
+    showModal() {
+      if (!this.isConnected) {
+        const error = new Error("not connected");
+        error.name = "InvalidStateError";
+        throw error;
+      }
+      this.open = true;
+    },
+    setAttribute(name) { if (name === "open") this.open = true; }
+  };
+  openDialogWhenConnected(dialog, { focus: () => { focused = true; } });
+  assert.equal(dialog.open, false);
+  dialog.isConnected = true; // caller appends root before microtask runs
+  await Promise.resolve();
+  assert.equal(dialog.open, true);
+  assert.equal(focused, true);
+});
+
+test("selfUpdateView tolerates missing fields in every update outcome", () => {
+  const available = { update: { status: "update_available", latest: "0.1.1-r22", current: "0.1.1-r21" } };
+  for (const about of [
+    { ...available, updating: true },
+    { ...available, updateResult: { ok: true } },
+    { ...available, updateResult: { ok: false } },
+    { ...available, updateResult: { ok: false, message: "not_newer" } },
+    { update: null, updateResult: { ok: false, message: "network" } },
+    {}
+  ]) {
+    const view = selfUpdateView(about);
+    assert.equal(typeof view.resultText, "string");
+    assert.ok(!view.resultText.includes("undefined"), view.resultText);
+  }
 });

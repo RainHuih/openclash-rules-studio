@@ -1,5 +1,4 @@
-require "json"
-require "net/http"
+require_relative "runtime"
 
 module OpenclashRulesStudio
   # Aggregates the Mihomo external-controller GET /connections snapshot

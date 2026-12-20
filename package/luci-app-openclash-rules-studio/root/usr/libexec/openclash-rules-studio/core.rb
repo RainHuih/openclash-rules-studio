@@ -1,6 +1,17 @@
 #!/usr/bin/env ruby
 
-require_relative "lib/openclash_rules_studio"
+# The Lua controller parses stdout as JSON; a load-time failure
+# (LoadError is a ScriptError, not StandardError -- e.g. a stdlib
+# require missing on the trimmed router Ruby) must still emit a
+# JSON error instead of crashing with empty stdout, which the UI
+# can only report as "rules core returned invalid JSON".
+begin
+  require_relative "lib/openclash_rules_studio"
+rescue ScriptError, StandardError => error
+  message = error.class.name.gsub(/[^A-Za-z0-9_:]/, "")
+  puts %({"ok":false,"error":{"code":"core_load_failed","message":"#{message}"}})
+  exit 0
+end
 
 unless ARGV.length == 2
   puts JSON.generate(
@@ -37,4 +48,9 @@ ensure
   end
 end
 
-puts JSON.generate(OpenclashRulesStudio.dispatch(command, payload))
+begin
+  puts JSON.generate(OpenclashRulesStudio.dispatch(command, payload))
+rescue ScriptError, StandardError => error
+  message = error.class.name.gsub(/[^A-Za-z0-9_:]/, "")
+  puts %({"ok":false,"error":{"code":"core_failed","message":"#{message}"}})
+end

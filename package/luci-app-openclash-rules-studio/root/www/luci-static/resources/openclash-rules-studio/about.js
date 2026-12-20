@@ -35,10 +35,33 @@ export function selfUpdateView(about) {
     resultText: !result
       ? (about.updating ? "Downloading and installing the update…" : "")
       : result.ok
-        ? `Updated to ${result.to}. Reload the page to use the new version.`
-        : `Update failed: ${result.message}`,
+        ? `Updated${result.to ? ` to ${result.to}` : ""}. Reload the page to use the new version.`
+        : `Update failed: ${result.message || "unknown error"}`,
     showReload: Boolean(result?.ok)
   };
+}
+
+// renderAboutWorkspace builds a detached root; the caller appends
+// it to the document afterwards. dialog.showModal() on a
+// disconnected dialog throws InvalidStateError, which aborted the
+// whole render after the tab bar (blank About page). Defer opening
+// until the dialog is connected.
+export function openDialogWhenConnected(dialog, focusTarget) {
+  const open = () => {
+    if (!dialog.isConnected || dialog.open) return;
+    if (typeof dialog.showModal === "function") {
+      try {
+        dialog.showModal();
+      } catch {
+        dialog.setAttribute("open", "");
+      }
+    } else {
+      dialog.setAttribute("open", "");
+    }
+    focusTarget?.focus();
+  };
+  if (dialog.isConnected) open();
+  else queueMicrotask(open);
 }
 
 export function renderAboutWorkspace(about, handlers) {
@@ -159,8 +182,8 @@ export function renderAboutWorkspace(about, handlers) {
     dialog.querySelector("[data-confirm-update]")
       .addEventListener("click", handlers.confirmUpdate);
     root.appendChild(dialog);
-    if (typeof dialog.showModal === "function") dialog.showModal();
-    dialog.querySelector("[data-confirm-cancel]")?.focus();
+    openDialogWhenConnected(
+      dialog, dialog.querySelector("[data-confirm-cancel]"));
   }
   return root;
 }

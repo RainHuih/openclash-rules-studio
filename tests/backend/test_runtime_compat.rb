@@ -232,3 +232,52 @@ class PrivateAddressEmbeddedTest < Minitest::Test
     refute private_address.private?("8.8.8.8")
   end
 end
+
+class TrimmedRubyLoadTest < Minitest::Test
+  LIB_DIR = File.expand_path(
+    "../../package/luci-app-openclash-rules-studio/root/usr/libexec/openclash-rules-studio/lib",
+    __dir__
+  )
+
+  # Regression: provider_health.rb/rule_stats.rb used top-level
+  # require "time"/"json"/"net/http". The trimmed router Ruby lacks
+  # those libraries, LoadError (a ScriptError) escaped every rescue,
+  # core.rb printed nothing, and the UI reported "rules core
+  # returned invalid JSON" with 0 rules. Only runtime.rb may require
+  # stdlib (yaml, plus its guarded optional requires); indented
+  # requires inside begin/rescue LoadError guards are fine.
+  def test_no_bare_stdlib_requires_outside_runtime
+    Dir[File.join(LIB_DIR, "*.rb")].each do |path|
+      next if File.basename(path) == "runtime.rb"
+
+      File.readlines(path).each do |line|
+        refute_match(/\Arequire\s+["']/, line,
+                     "#{File.basename(path)}: #{line.strip}")
+      end
+    end
+  end
+
+  def test_full_dispatch_loads_under_compat_shims
+    script = <<~RUBY
+      ENV["RULES_STUDIO_FORCE_COMPAT"] = "1"
+      %i[FileUtils JSON IPAddr Net Open3 Resolv SecureRandom Set Tempfile URI Digest].each do |name|
+        Object.send(:remove_const, name) if Object.const_defined?(name)
+      end
+      require #{File.join(LIB_DIR, "openclash_rules_studio").inspect}
+      result = OpenclashRulesStudio.dispatch("ping", {"x" => 1})
+      raise "ping" unless result["ok"] && result["data"]["pong"]
+      warnings = OpenclashRulesStudio::ShadowRules.analyze([
+        {"type" => "DOMAIN-SUFFIX", "payload" => "example.com", "target" => "DIRECT"},
+        {"type" => "DOMAIN", "payload" => "www.example.com", "target" => "DIRECT"},
+        {"type" => "IP-CIDR", "payload" => "192.0.2.0/24", "target" => "DIRECT", "options" => ["no-resolve"]}
+      ])
+      raise "shadow" unless warnings.length == 1 && warnings[0][:index] == 1
+      health = OpenclashRulesStudio::ProviderHealth.report([], "/nonexistent-home")
+      raise "health" unless health.is_a?(Array) || health.is_a?(Hash)
+      puts "compat-dispatch-ok"
+    RUBY
+    stdout, stderr, status = Open3.capture3(RbConfig.ruby, "-e", script)
+    assert status.success?, stderr
+    assert_includes stdout, "compat-dispatch-ok"
+  end
+end

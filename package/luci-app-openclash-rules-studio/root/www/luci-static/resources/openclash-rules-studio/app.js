@@ -1,5 +1,5 @@
-import { request } from "./api.js?v=0.1.1-r21.2";
-import { createInitialState, draftNeedsSave, duplicateProviderName, hasUnsavedWork, isDraftEditAction, reduce } from "./state.js?v=0.1.1-r21.2";
+import { request } from "./api.js?v=0.1.1-r21.3";
+import { createInitialState, draftNeedsSave, duplicateProviderName, hasUnsavedWork, isDraftEditAction, reduce } from "./state.js?v=0.1.1-r21.3";
 import {
   MAX_IMPORT_BYTES,
   batchDeleteConfirmMessage,
@@ -11,7 +11,7 @@ import {
   ruleSignature,
   ruleTypeOptions,
   targetOptions
-} from "./rules.js?v=0.1.1-r21.2";
+} from "./rules.js?v=0.1.1-r21.3";
 import {
   buildRuleListPath,
   findRuleListConflict,
@@ -21,8 +21,8 @@ import {
   providerFormatOptions,
   providerTypeOptions,
   renderProvidersWorkspace
-} from "./providers.js?v=0.1.1-r21.2";
-import { renderFiltersWorkspace } from "./filters.js?v=0.1.1-r21.2";
+} from "./providers.js?v=0.1.1-r21.3";
+import { renderFiltersWorkspace } from "./filters.js?v=0.1.1-r21.3";
 import {
   createLibraryProvider,
   defaultLibraryDownloadProxy,
@@ -32,7 +32,7 @@ import {
   libraryVariants,
   renderLibraryWorkspace,
   suggestLibraryTarget
-} from "./library.js?v=0.1.1-r21.2";
+} from "./library.js?v=0.1.1-r21.3";
 import {
   applyRequestBody,
   canApply,
@@ -46,11 +46,11 @@ import {
   renderApplyReview,
   reviewState,
   syncReviewWithDraft
-} from "./review.js?v=0.1.1-r21.2";
-import { WORKSPACE_TABS, nextTabIndex, shouldLoadLibrary } from "./tabs.js?v=0.1.1-r21.2";
-import { renderAboutWorkspace } from "./about.js?v=0.1.1-r21.2";
-import { normalizeTestResult, renderTesterWorkspace } from "./tester.js?v=0.1.1-r21.2";
-import { backupDiffSummary, formatBackupTime, renderBackupsWorkspace } from "./backups.js?v=0.1.1-r21.2";
+} from "./review.js?v=0.1.1-r21.3";
+import { WORKSPACE_TABS, nextTabIndex, shouldLoadLibrary } from "./tabs.js?v=0.1.1-r21.3";
+import { renderAboutWorkspace } from "./about.js?v=0.1.1-r21.3";
+import { normalizeTestResult, renderTesterWorkspace } from "./tester.js?v=0.1.1-r21.3";
+import { backupDiffSummary, formatBackupTime, renderBackupsWorkspace } from "./backups.js?v=0.1.1-r21.3";
 
 const root = document.getElementById("rules-studio");
 const content = document.getElementById("rs-content");
@@ -704,7 +704,11 @@ function aboutHandlers() {
         aboutView = {
           ...aboutView,
           updating: false,
-          updateResult: { ok: true, from: response.data.from, to: response.data.to }
+          updateResult: {
+            ok: true,
+            from: response.data?.from || aboutView.update?.current || "",
+            to: response.data?.to || aboutView.update?.latest || ""
+          }
         };
       } catch (error) {
         aboutView = {

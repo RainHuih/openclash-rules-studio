@@ -1,4 +1,4 @@
-require "time"
+require_relative "runtime"
 
 module OpenclashRulesStudio
   # Local freshness report for rule providers: when the provider's

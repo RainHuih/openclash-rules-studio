@@ -8,11 +8,11 @@ import {
 test("workspace tabs place Library after Rule Lists and have no Review tab", () => {
   assert.deepEqual(
     WORKSPACE_TABS.map(([id]) => id),
-    ["rules", "test", "providers", "library", "filters", "about"]
+    ["rules", "test", "providers", "library", "filters", "backups", "about"]
   );
   assert.deepEqual(
     WORKSPACE_TABS.map(([, label]) => label),
-    ["Rules", "Test", "Rule Lists", "Library", "Fake-IP", "About"]
+    ["Rules", "Test", "Rule Lists", "Library", "Fake-IP", "Backups", "About"]
   );
 });
 

@@ -18,8 +18,8 @@ class FileEditorTest < Minitest::Test
     assert_includes rendered["rules_text"], "unknown-top-level: keep-me"
     assert_includes rendered["rules_text"], "## commented example"
     assert_includes rendered["rules_text"], "custom-field: preserve-this"
-    assert_includes rendered["rules_text"], "DOMAIN-SUFFIX,guzzoni.apple.com,DIRECT"
-    assert_match(/^  LinkedIn:$/, rendered["rules_text"])
+    assert_includes rendered["rules_text"], "DOMAIN-SUFFIX,service-a.example.com,DIRECT"
+    assert_match(/^  ExampleService:$/, rendered["rules_text"])
     assert_includes rendered["filters_text"], "## keep this comment"
   end
 
@@ -29,9 +29,9 @@ class FileEditorTest < Minitest::Test
     rendered = @editor.render(draft)
     rules_text = rendered["rules_text"].split("rules:\n", 2).last
 
-    assert_operator rules_text.index("RULE-SET,AppleFlow-AI-All"),
+    assert_operator rules_text.index("RULE-SET,ProviderB-All"),
                     :<,
-                    rules_text.index("RULE-SET,LinkedIn")
+                    rules_text.index("RULE-SET,ExampleService")
   end
 
   def test_render_is_stable_for_an_unchanged_draft
@@ -48,7 +48,7 @@ class FileEditorTest < Minitest::Test
     filters_text = rendered["filters_text"]
 
     assert_operator filters_text.index("# fake filter fixture"), :<, filters_text.index("*.local")
-    assert_operator filters_text.index("## keep this comment"), :<, filters_text.index("gspe1-ssl.ls.apple.com")
+    assert_operator filters_text.index("## keep this comment"), :<, filters_text.index("service-b.example.com")
   end
 
   def test_unmanaged_rules_keep_their_position_between_managed_rules
@@ -79,8 +79,8 @@ class FileEditorTest < Minitest::Test
     draft["rules"].first["enabled"] = false
     rendered = @editor.render(draft)
 
-    refute_match(/^\s+- RULE-SET,LinkedIn/, rendered["rules_text"])
-    assert_includes rendered["rules_text"], "# rules-studio-disabled: RULE-SET,LinkedIn"
+    refute_match(/^\s+- RULE-SET,ExampleService/, rendered["rules_text"])
+    assert_includes rendered["rules_text"], "# rules-studio-disabled: RULE-SET,ExampleService"
 
     Dir.mktmpdir do |tmpdir|
       rules_path = File.join(tmpdir, "rules.list")
@@ -90,7 +90,7 @@ class FileEditorTest < Minitest::Test
       reloaded = OpenclashRulesStudio::FileEditor.new(rules_path, filters_path).load
 
       assert_equal false, reloaded.rules.first["enabled"]
-      assert_equal "LinkedIn", reloaded.rules.first["payload"]
+      assert_equal "ExampleService", reloaded.rules.first["payload"]
       assert_equal draft["rules"].length, reloaded.rules.length
     end
   end
@@ -104,7 +104,7 @@ class FileEditorTest < Minitest::Test
     }
     rendered = @editor.render(draft)["rules_text"]
 
-    assert_includes rendered, "https://example.com/LinkedIn.yaml"
+    assert_includes rendered, "https://example.com/ExampleService.yaml"
     refute_includes rendered, "127.0.0.1:9090"
     refute_includes rendered, "/tmp/evil.yaml"
     assert_includes rendered, "custom-field: preserve-this"
@@ -140,7 +140,7 @@ class FileEditorTest < Minitest::Test
         #{File.join(FIXTURES, "custom_fake_filter.list").inspect}
       )
       targets = editor.load.rules.map { |rule| rule["target"] }
-      abort targets.inspect unless targets.any? { |target| target.include?("\\u793e\\u4ea4\\u5a92\\u4f53") }
+      abort targets.inspect unless targets.any? { |target| target.include?("Example Group A") }
       puts "c-locale-ok"
     RUBY
     stdout, stderr, status = Open3.capture3(

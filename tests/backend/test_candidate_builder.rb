@@ -32,22 +32,22 @@ class CandidateBuilderTest < Minitest::Test
     path = @builder.build(
       <<~YAML,
         rule-providers:
-          LinkedIn:
+          ExampleService:
             type: http
             behavior: classical
             format: yaml
-            url: https://example.com/LinkedIn.yaml
-            path: ./rule_provider/LinkedIn.yaml
+            url: https://example.com/ExampleService.yaml
+            path: ./rule_provider/ExampleService.yaml
             interval: 86400
         rules:
-          - DOMAIN,linkedin.com,DIRECT-GROUP
+          - DOMAIN,service.example.com,DIRECT-GROUP
       YAML
       "*.lan\n*.local\n"
     )
 
     config = YAML.safe_load(File.read(path))
-    assert config.fetch("rule-providers", {}).key?("LinkedIn")
-    assert_includes config["rules"], "DOMAIN,linkedin.com,DIRECT-GROUP"
+    assert config.fetch("rule-providers", {}).key?("ExampleService")
+    assert_includes config["rules"], "DOMAIN,service.example.com,DIRECT-GROUP"
     assert_equal ["*.lan", "*.local"], config.dig("dns", "fake-ip-filter")
   ensure
     FileUtils.rm_f(path) if path

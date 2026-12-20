@@ -87,6 +87,79 @@ export function filterRules(rules, query) {
   );
 }
 
+// Mihomo reports matched rule types in its own spelling
+// (DomainSuffix, IPCIDR, RuleSet, ...) while draft rules use the
+// config spelling (DOMAIN-SUFFIX, IP-CIDR, RULE-SET). Normalise by
+// dropping separators and case so both sides meet. Domain payloads
+// are case-insensitive; other payloads (provider names, CIDRs,
+// ports) compare verbatim after trimming.
+const DOMAIN_PAYLOAD_TYPES = new Set([
+  "domain", "domainsuffix", "domainkeyword", "geosite"
+]);
+
+export function normalizeRuleStatsKey(type, payload) {
+  const normalizedType = String(type || "").toLowerCase().replace(/[-_\s]/g, "");
+  let normalizedPayload = String(payload || "").trim();
+  if (DOMAIN_PAYLOAD_TYPES.has(normalizedType)) {
+    normalizedPayload = normalizedPayload.toLowerCase().replace(/\.$/, "");
+  }
+  return `${normalizedType},${normalizedPayload}`;
+}
+
+// Map of rule id -> current connection count, from a rule-stats
+// response ({available, by_rule: [{rule: "TYPE,payload", type,
+// count}]}). Unavailable/malformed stats yield an empty map, which
+// hides every badge. Duplicate draft rules share the count of their
+// TYPE,payload pair (the controller cannot tell them apart).
+export function matchRuleStats(rules, stats) {
+  const counts = new Map();
+  if (!stats?.available || !Array.isArray(stats.by_rule)) return counts;
+  const byKey = new Map();
+  stats.by_rule.forEach((row) => {
+    if (!row) return;
+    const ruleText = String(row.rule || "");
+    const comma = ruleText.indexOf(",");
+    const type = row.type || (comma >= 0 ? ruleText.slice(0, comma) : ruleText);
+    const payload = comma >= 0 ? ruleText.slice(comma + 1) : "";
+    const key = normalizeRuleStatsKey(type, payload);
+    byKey.set(key, (byKey.get(key) || 0) + (Number(row.count) || 0));
+  });
+  (Array.isArray(rules) ? rules : []).forEach((rule) => {
+    const count = byKey.get(normalizeRuleStatsKey(rule.type, rule.payload));
+    if (count) counts.set(rule.id, count);
+  });
+  return counts;
+}
+
+// Shadow badge for one rule from state shadow_warnings. Warnings
+// carry rule ids, so the badge stays on its rule across reorders;
+// the "#N" is the shadowing rule's current 1-based position, and
+// the badge disappears if that rule was deleted. Falls back to
+// index matching when ids are absent (older state payloads).
+export function shadowBadgeFor(rule, index, rules, warnings) {
+  if (!Array.isArray(warnings)) return null;
+  const warning = warnings.find((entry) =>
+    entry && (entry.id ? entry.id === rule.id : entry.index === index)
+  );
+  if (!warning) return null;
+  let shadowedBy = warning.shadowed_by;
+  if (warning.shadowed_by_id) {
+    const position = (Array.isArray(rules) ? rules : [])
+      .findIndex((entry) => entry.id === warning.shadowed_by_id);
+    if (position < 0) return null;
+    shadowedBy = position;
+  }
+  if (!Number.isInteger(shadowedBy) || shadowedBy < 0) return null;
+  return {
+    text: `\u26a0 Shadowed by #${shadowedBy + 1}`,
+    title: warning.message || "This rule can never match"
+  };
+}
+
+export function hitBadgeText(count) {
+  return count === 1 ? "1 hit" : `${count} hits`;
+}
+
 export function renderRulesWorkspace(state, handlers) {
   const root = document.createElement("section");
   root.className = "rs-workspace rs-rules-workspace";
@@ -94,6 +167,8 @@ export function renderRulesWorkspace(state, handlers) {
 
   const toolbar = document.createElement("div");
   toolbar.className = "rs-toolbar rs-rule-toolbar";
+  const selectMode = Boolean(state.selectMode);
+  const selectedIds = new Set(state.selectedRuleIds || []);
   toolbar.innerHTML = `
     <div>
       <h3 id="rs-rules-title">Rules</h3>
@@ -101,6 +176,10 @@ export function renderRulesWorkspace(state, handlers) {
     </div>
     <div class="rs-actions rs-rule-toolbar-actions">
       <input id="rs-rule-search" class="rs-rule-search" type="search" placeholder="Search rules" aria-label="Search rules">
+      <button id="rs-select-rules" class="cbi-button" type="button" aria-pressed="${selectMode}">${selectMode ? "Done" : "Select"}</button>
+      <button id="rs-export-draft" class="cbi-button" type="button">Export draft</button>
+      <button id="rs-import-draft" class="cbi-button" type="button">Import draft</button>
+      <input id="rs-import-file" type="file" accept="application/json,.json" hidden>
       <button id="rs-add-rule" class="cbi-button cbi-button-apply" type="button">Add rule</button>
     </div>
   `;
@@ -127,12 +206,17 @@ export function renderRulesWorkspace(state, handlers) {
   });
   root.appendChild(columns);
 
+  if (selectMode) {
+    root.appendChild(bulkBar(state, selectedIds, handlers));
+  }
+
+  const hitCounts = matchRuleStats(state.draft.rules, state.ruleStats);
   const list = document.createElement("div");
   list.className = "rs-rule-list";
   const visible = new Set(filterRules(state.draft.rules, query).map((rule) => rule.id));
   state.draft.rules.forEach((rule, index) => {
     if (!visible.has(rule.id)) return;
-    list.appendChild(ruleRow(rule, index, state.draft.rules.length, handlers));
+    list.appendChild(ruleRow(rule, index, state, hitCounts, selectedIds, handlers));
   });
   if (!state.draft.rules.length) {
     const empty = document.createElement("div");
@@ -148,6 +232,15 @@ export function renderRulesWorkspace(state, handlers) {
   root.appendChild(list);
 
   toolbar.querySelector("#rs-add-rule").addEventListener("click", handlers.add);
+  toolbar.querySelector("#rs-select-rules").addEventListener("click", () => handlers.toggleSelectMode?.());
+  toolbar.querySelector("#rs-export-draft").addEventListener("click", () => handlers.exportDraft?.());
+  const importFile = toolbar.querySelector("#rs-import-file");
+  toolbar.querySelector("#rs-import-draft").addEventListener("click", () => importFile.click());
+  importFile.addEventListener("change", () => {
+    const file = importFile.files?.[0];
+    importFile.value = "";
+    if (file) handlers.importDraft?.(file);
+  });
   searchInput.addEventListener("input", () => {
     if (handlers.search) handlers.search(searchInput.value);
     else handlers.refresh?.();
@@ -166,17 +259,72 @@ export function ruleTypeCategory(type) {
   return "other";
 }
 
-function ruleRow(rule, index, count, handlers) {
+function bulkBar(state, selectedIds, handlers) {
+  const bar = document.createElement("div");
+  bar.className = "rs-bulk-bar";
+  const count = document.createElement("span");
+  count.className = "rs-bulk-count";
+  count.textContent = `${selectedIds.size} selected`;
+  const targetSelect = document.createElement("select");
+  targetSelect.setAttribute("aria-label", "Bulk target policy group");
+  targetOptions(state.groups, undefined, "Choose target\u2026").forEach((optionModel) => {
+    const option = document.createElement("option");
+    option.value = optionModel.value;
+    option.textContent = optionModel.label;
+    option.selected = optionModel.selected;
+    option.disabled = optionModel.disabled;
+    targetSelect.appendChild(option);
+  });
+  const none = selectedIds.size === 0;
+  const button = (label, operation, disabled = none) => {
+    const element = document.createElement("button");
+    element.type = "button";
+    element.className = "cbi-button";
+    element.textContent = label;
+    element.disabled = disabled;
+    element.addEventListener("click", () => handlers.batch?.(operation()));
+    return element;
+  };
+  const done = document.createElement("button");
+  done.type = "button";
+  done.className = "cbi-button";
+  done.textContent = "Done";
+  done.addEventListener("click", () => handlers.toggleSelectMode?.());
+  bar.append(
+    count,
+    targetSelect,
+    button("Set target", () => ({ kind: "set-target", target: targetSelect.value })),
+    button("Enable", () => ({ kind: "enable" })),
+    button("Disable", () => ({ kind: "disable" })),
+    button("Delete", () => ({ kind: "delete" })),
+    done
+  );
+  return bar;
+}
+
+function ruleRow(rule, index, state, hitCounts, selectedIds, handlers) {
+  const count = state.draft.rules.length;
   const row = document.createElement("article");
   row.className = `rs-rule-row${rule.enabled === false ? " is-disabled" : ""}`;
   row.dataset.ruleId = rule.id;
   row.setAttribute("aria-label", ruleAriaLabel(rule));
 
-  const grip = document.createElement("span");
-  grip.className = "rs-drag-handle";
-  grip.setAttribute("aria-hidden", "true");
-  grip.title = "Rule order matters — use the arrow buttons to reorder";
-  grip.innerHTML = '<svg viewBox="0 0 10 16" fill="currentColor" aria-hidden="true"><circle cx="2.5" cy="2.5" r="1.4"/><circle cx="7.5" cy="2.5" r="1.4"/><circle cx="2.5" cy="8" r="1.4"/><circle cx="7.5" cy="8" r="1.4"/><circle cx="2.5" cy="13.5" r="1.4"/><circle cx="7.5" cy="13.5" r="1.4"/></svg>';
+  let grip;
+  if (state.selectMode) {
+    grip = document.createElement("input");
+    grip.type = "checkbox";
+    grip.className = "rs-select-checkbox";
+    grip.checked = selectedIds.has(rule.id);
+    grip.setAttribute("aria-label", `Select ${ruleAriaLabel(rule)}`);
+    grip.addEventListener("change", () => handlers.toggleSelected?.(rule.id));
+    if (grip.checked) row.classList.add("is-selected");
+  } else {
+    grip = document.createElement("span");
+    grip.className = "rs-drag-handle";
+    grip.setAttribute("aria-hidden", "true");
+    grip.title = "Rule order matters \u2014 use the arrow buttons to reorder";
+    grip.innerHTML = '<svg viewBox="0 0 10 16" fill="currentColor" aria-hidden="true"><circle cx="2.5" cy="2.5" r="1.4"/><circle cx="7.5" cy="2.5" r="1.4"/><circle cx="2.5" cy="8" r="1.4"/><circle cx="7.5" cy="8" r="1.4"/><circle cx="2.5" cy="13.5" r="1.4"/><circle cx="7.5" cy="13.5" r="1.4"/></svg>';
+  }
   const order = document.createElement("span");
   order.className = "rs-rule-index";
   order.textContent = String(index + 1);
@@ -200,8 +348,29 @@ function ruleRow(rule, index, count, handlers) {
   const target = document.createElement("small");
   target.className = "rs-rule-target rs-target-pill";
   target.textContent = rule.target || "No target";
-  summary.append(type, payload, target);
-  summary.addEventListener("click", () => handlers.edit(rule));
+  const badges = document.createElement("span");
+  badges.className = "rs-rule-badges";
+  const hits = hitCounts.get(rule.id);
+  if (hits) {
+    const badge = document.createElement("span");
+    badge.className = "rs-hit-badge";
+    badge.textContent = hitBadgeText(hits);
+    badge.title = "Current connections matching this rule";
+    badges.appendChild(badge);
+  }
+  const shadow = shadowBadgeFor(rule, index, state.draft.rules, state.shadowWarnings);
+  if (shadow) {
+    const badge = document.createElement("span");
+    badge.className = "rs-shadow-badge";
+    badge.textContent = shadow.text;
+    badge.title = shadow.title;
+    badges.appendChild(badge);
+  }
+  summary.append(type, payload, badges, target);
+  summary.addEventListener("click", () => {
+    if (state.selectMode) handlers.toggleSelected?.(rule.id);
+    else handlers.edit(rule);
+  });
 
   const controls = document.createElement("div");
   controls.className = "rs-row-actions rs-rule-actions";

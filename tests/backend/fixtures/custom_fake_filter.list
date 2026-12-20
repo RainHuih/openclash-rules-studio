@@ -1,5 +1,5 @@
 # fake filter fixture
 *.local
-guzzoni.apple.com
+service-a.example.com
 ## keep this comment
-gspe1-ssl.ls.apple.com
+service-b.example.com

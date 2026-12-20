@@ -38,13 +38,13 @@ const groups = [
 
 function item(overrides = {}) {
   return {
-    id: "rule/Clash/LinkedIn",
-    name: "LinkedIn",
-    title: "领英",
+    id: "rule/Clash/ExampleService",
+    name: "ExampleService",
+    title: "示例服务",
     categories: ["global"],
-    source_path: "rule/Clash/LinkedIn/LinkedIn.yaml",
-    standard_url: "https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Clash/LinkedIn/LinkedIn.yaml",
-    no_resolve_url: "https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Clash/LinkedIn/LinkedIn_No_Resolve.yaml",
+    source_path: "rule/Clash/ExampleService/ExampleService.yaml",
+    standard_url: "https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Clash/ExampleService/ExampleService.yaml",
+    no_resolve_url: "https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Clash/ExampleService/ExampleService_No_Resolve.yaml",
     ...overrides
   };
 }
@@ -61,7 +61,7 @@ test("library search matches translated titles, names, paths, and categories", (
     })
   ];
 
-  assert.deepEqual(filterLibraryItems(items, { query: "领英" }).map((entry) => entry.name), ["LinkedIn"]);
+  assert.deepEqual(filterLibraryItems(items, { query: "示例服务" }).map((entry) => entry.name), ["ExampleService"]);
   assert.deepEqual(filterLibraryItems(items, { query: "GameDownload" }).map((entry) => entry.name), ["GameDownload"]);
   assert.deepEqual(filterLibraryItems(items, { category: "game" }).map((entry) => entry.name), ["GameDownload"]);
 });
@@ -114,7 +114,7 @@ test("library page numbers keep first, last, neighbours, and ellipses", () => {
 });
 
 test("library target recommendation prefers exact services and leaves unknowns empty", () => {
-  assert.equal(suggestLibraryTarget(item(), groups), "🌐 社交媒体");
+  assert.equal(suggestLibraryTarget(item({ name: "Reddit", title: "Reddit" }), groups), "🌐 社交媒体");
   assert.equal(suggestLibraryTarget(item({ name: "GitHub", title: "GitHub" }), groups), "🚀 GitHub");
   assert.equal(suggestLibraryTarget(item({ name: "OpenAI", title: "OpenAI" }), groups), "🤖 ChatGPT");
   assert.equal(suggestLibraryTarget(item({ name: "Claude", title: "Claude" }), groups), "🤖 Claude");
@@ -134,12 +134,12 @@ test("library variants retain original names and give No Resolve a suffix", () =
   const noResolve = createLibraryProvider(source, "no-resolve", "🚀 GitHub");
 
   assert.deepEqual(variants.map((variant) => variant.id), ["standard", "no-resolve"]);
-  assert.equal(standard.name, "LinkedIn");
+  assert.equal(standard.name, "ExampleService");
   assert.equal(standard.url, source.standard_url);
-  assert.equal(standard.path, "./rule_provider/LinkedIn.yaml");
-  assert.equal(noResolve.name, "LinkedIn-NoResolve");
+  assert.equal(standard.path, "./rule_provider/ExampleService.yaml");
+  assert.equal(noResolve.name, "ExampleService-NoResolve");
   assert.equal(noResolve.url, source.no_resolve_url);
-  assert.equal(noResolve.path, "./rule_provider/LinkedIn-NoResolve.yaml");
+  assert.equal(noResolve.path, "./rule_provider/ExampleService-NoResolve.yaml");
   assert.equal(noResolve.proxy, "🚀 GitHub");
 });
 
@@ -148,7 +148,7 @@ test("installed detection compares the selected variant URL", () => {
   const providers = [
     {
       id: "p1",
-      name: "LinkedIn",
+      name: "ExampleService",
       type: "http",
       url: source.standard_url
     }

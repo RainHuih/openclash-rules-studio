@@ -65,7 +65,7 @@ const fuzzyRules = [
   { type: "DOMAIN-SUFFIX", payload: "examplecorp.com", target: "DIRECT", enabled: true },
   { type: "DOMAIN", payload: "apple.com", target: "Proxy", enabled: true },
   { type: "DOMAIN-KEYWORD", payload: "google", target: "Proxy", enabled: false },
-  { type: "RULE-SET", payload: "AppleFlow-AI-All", target: "Proxy", enabled: true },
+  { type: "RULE-SET", payload: "Pineapple-All", target: "Proxy", enabled: true },
   { type: "IP-CIDR", payload: "10.0.0.0/8", target: "DIRECT", enabled: true }
 ];
 
@@ -84,7 +84,7 @@ test("fuzzy search ranks prefix above substring and lists all matches", () => {
 test("fuzzy search ignores separators and matches subsequence", () => {
   assert.equal(fuzzySearchRules(fuzzyRules, "pushapple")[0].index, 1);
   assert.equal(fuzzySearchRules(fuzzyRules, "excorp")[0].index, 2);
-  assert.equal(fuzzySearchRules(fuzzyRules, "apple-flow")[0].index, 5);
+  assert.equal(fuzzySearchRules(fuzzyRules, "pine-apple")[0].index, 5);
 });
 
 test("fuzzy search handles typo, empty and no match", () => {

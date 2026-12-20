@@ -646,7 +646,7 @@ class RedactorSixthRoundTest < Minitest::Test
   # is deliberately loose (fixed code runs in well under a second)
   # so slow CI does not flake.
   def test_long_flow_value_after_emoji_prefix_is_fast
-    text = "🌐🇺🇸 社交媒体\n" \
+    text = "🌐🇺🇸 Example Group\n" \
            "X-Api-Key: [#{'a' * 240_000}, 🌐🇺🇸, \"a]b\", second-secret]\n" \
            "next: keep\n"
     started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -656,7 +656,7 @@ class RedactorSixthRoundTest < Minitest::Test
     assert_operator elapsed, :<, 5.0,
                     "flow redaction took #{elapsed.round(2)}s (quadratic?)"
     refute_includes redacted, "second-secret"
-    assert_includes redacted, "🌐🇺🇸 社交媒体"
+    assert_includes redacted, "🌐🇺🇸 Example Group"
     assert_includes redacted, "X-Api-Key: [REDACTED]"
     assert_includes redacted, "next: keep"
     assert_equal Encoding::UTF_8, redacted.encoding

@@ -1534,8 +1534,16 @@ module OpenclashRulesStudio
       return unless @draft_store.respond_to?(:read)
 
       draft = @draft_store.read
-      return if draft && draft["revision"].to_s ==
-                candidate["draft_revision"].to_s
+      # A nil draft_revision means "no draft existed when the
+      # candidate was prepared" (backup restore): a draft that
+      # appeared since must abort the apply rather than be silently
+      # discarded by discard_applied_draft.
+      if candidate["draft_revision"].nil?
+        return if draft.nil?
+      elsif draft && draft["revision"].to_s ==
+            candidate["draft_revision"].to_s
+        return
+      end
 
       raise ApplyFailure.new(
         "preview_stale",

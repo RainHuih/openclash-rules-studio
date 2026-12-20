@@ -39,6 +39,13 @@ function index()
 	entry({"admin", "services", "openclash", "rules-studio", "api", "test-provider"}, post("action_test_provider")).leaf = true
 	entry({"admin", "services", "openclash", "rules-studio", "api", "test-rule"}, post("action_test_rule")).leaf = true
 	entry({"admin", "services", "openclash", "rules-studio", "api", "apply"}, post("action_apply")).leaf = true
+	entry({"admin", "services", "openclash", "rules-studio", "api", "rule-stats"}, call("action_rule_stats")).leaf = true
+	entry({"admin", "services", "openclash", "rules-studio", "api", "provider-health"}, call("action_provider_health")).leaf = true
+	entry({"admin", "services", "openclash", "rules-studio", "api", "backups"}, call("action_backups")).leaf = true
+	entry({"admin", "services", "openclash", "rules-studio", "api", "backup-diff"}, call("action_backup_diff")).leaf = true
+	entry({"admin", "services", "openclash", "rules-studio", "api", "backup-restore"}, post("action_backup_restore")).leaf = true
+	entry({"admin", "services", "openclash", "rules-studio", "api", "draft-export"}, call("action_draft_export")).leaf = true
+	entry({"admin", "services", "openclash", "rules-studio", "api", "draft-import"}, post("action_draft_import")).leaf = true
 end
 
 local function json_error(status, code, message)
@@ -354,4 +361,40 @@ end
 function action_apply()
 	local payload = read_json_body()
 	if payload then start_apply(payload) end
+end
+
+-- Read-only GETs use the same XHR/CSRF guard as state/about; the
+-- two mutating actions go through read_json_body (POST + guard).
+function action_rule_stats()
+	if require_xhr() then call_core("rule-stats", "{}") end
+end
+
+function action_provider_health()
+	if require_xhr() then call_core("provider-health", "{}") end
+end
+
+function action_backups()
+	if require_xhr() then call_core("backups", "{}") end
+end
+
+function action_backup_diff()
+	if require_xhr() then
+		-- Only the backup id crosses; the core validates it against
+		-- the strict backup-id pattern (no client paths).
+		call_core("backup-diff", json.stringify({id = http.formvalue("id") or ""}))
+	end
+end
+
+function action_backup_restore()
+	local payload = read_json_body()
+	if payload then call_core("backup-restore", payload) end
+end
+
+function action_draft_export()
+	if require_xhr() then call_core("draft-export", "{}") end
+end
+
+function action_draft_import()
+	local payload = read_json_body()
+	if payload then call_core("draft-import", payload) end
 end

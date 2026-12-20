@@ -29,7 +29,7 @@ class ApplyManagerTest < Minitest::Test
     @candidate = @editor.render(@snapshot.to_draft)
     @candidate["base_digest"] = @snapshot.digest
     @candidate["required_groups"] = ["DIRECT", "REJECT"]
-    @candidate["changed_providers"] = ["AppleFlow-AI-All"]
+    @candidate["changed_providers"] = ["ProviderB-All"]
 
     @fake_state = File.join(@tmpdir, "fake-openclash")
     ENV["FAKE_OPENCLASH_STATE"] = @fake_state

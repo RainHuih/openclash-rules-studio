@@ -1,4 +1,7 @@
-const GET_ACTIONS = new Set(["state", "library", "apply-status", "about"]);
+const GET_ACTIONS = new Set([
+  "state", "library", "apply-status", "about",
+  "rule-stats", "provider-health", "backups", "backup-diff", "draft-export"
+]);
 
 export class ApiError extends Error {
   constructor(message, details = {}) {
@@ -23,7 +26,7 @@ export async function request(action, payload = {}, options = {}) {
   // Token on every request: some uhttpd builds do not expose the
   // X-Requested-With header to Lua, and the guard accepts either.
   headers["X-CSRF-Token"] = token;
-  const query = new URLSearchParams({ token });
+  const query = new URLSearchParams({ token, ...(options.query || {}) });
   url += `?${query.toString()}`;
   if (method === "POST") {
     headers["Content-Type"] = "application/json";

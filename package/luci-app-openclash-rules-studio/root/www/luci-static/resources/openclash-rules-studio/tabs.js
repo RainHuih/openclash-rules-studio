@@ -4,6 +4,7 @@ export const WORKSPACE_TABS = Object.freeze([
   ["providers", "Rule Lists"],
   ["library", "Library"],
   ["filters", "Fake-IP"],
+  ["backups", "Backups"],
   ["about", "About"]
 ]);
 

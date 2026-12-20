@@ -1,14 +1,19 @@
 require_relative "runtime"
 require_relative "apply_manager"
+require_relative "backup_history"
 require_relative "candidate_builder"
 require_relative "diff_builder"
 require_relative "draft_store"
+require_relative "draft_transfer"
 require_relative "file_editor"
 require_relative "library_catalog"
 require_relative "mihomo_client"
+require_relative "provider_health"
 require_relative "provider_tester"
+require_relative "rule_stats"
 require_relative "rule_tester"
 require_relative "self_updater"
+require_relative "shadow_rules"
 require_relative "redactor"
 require_relative "validator"
 require_relative "version"
@@ -58,7 +63,11 @@ module OpenclashRulesStudio
         "digest" => snapshot.digest,
         "has_draft" => !draft.nil?,
         "draft" => public_draft(data),
-        "groups" => @mihomo.groups
+        "groups" => @mihomo.groups,
+        # For the Rules shadow badges. Enriched with rule ids so the
+        # frontend can keep a badge on its rule across reorders; the
+        # analysis itself is refreshed on every state load.
+        "shadow_warnings" => shadow_warnings_for(data["rules"])
       }
     end
 
@@ -315,6 +324,9 @@ module OpenclashRulesStudio
         groups.map { |group| group["name"] },
         groups_known: known
       )
+      # Shadowed rules are warnings, never blocking: the apply modal
+      # lists them with the other findings and Confirm stays enabled.
+      findings += shadow_findings(draft["rules"])
       {
         "findings" => findings,
         "valid" => findings.none? { |finding| finding["level"] == "error" }
@@ -423,6 +435,22 @@ module OpenclashRulesStudio
     # flock fd and publishes progress through the status file.
     def apply_async(payload)
       candidate = prepare_apply_candidate(payload)
+      start_candidate_apply(candidate)
+    rescue Conflict => error
+      # apply_locked belongs to the running apply; do not touch its status.
+      manager.record_failure(error.code, error.message) unless error.code == "apply_locked"
+      raise
+    rescue StandardError => error
+      # Same as synchronous apply: a prepare failure (or any other
+      # pre-fork error) is persisted for apply-status, not lost.
+      manager.record_failure("apply_failed", Redactor.text("#{error.class.name}: #{error.message}"))
+      raise
+    end
+
+    # Shared async start for a prepared candidate (draft apply and
+    # backup restore): lock acquisition is synchronous so contention
+    # is reported to the caller; only the long apply is forked.
+    def start_candidate_apply(candidate)
       mgr = manager
       begin
         acquired = mgr.acquire_lock
@@ -458,15 +486,6 @@ module OpenclashRulesStudio
         mgr.release_lock if mgr.lock_held?
         raise
       end
-    rescue Conflict => error
-      # apply_locked belongs to the running apply; do not touch its status.
-      manager.record_failure(error.code, error.message) unless error.code == "apply_locked"
-      raise
-    rescue StandardError => error
-      # Same as synchronous apply: a prepare failure (or any other
-      # pre-fork error) is persisted for apply-status, not lost.
-      manager.record_failure("apply_failed", Redactor.text("#{error.class.name}: #{error.message}"))
-      raise
     end
 
     def fork_apply_child(mgr, candidate)
@@ -541,7 +560,228 @@ module OpenclashRulesStudio
       manager.status
     end
 
+    # Current-connection hit counts per matched rule, via the Mihomo
+    # controller (endpoint/secret/loopback handling lives in
+    # MihomoClient + ControllerConfig). Unreachable controller is a
+    # normal state, not an error: the UI hides the badges.
+    def rule_stats(_payload = {})
+      result = RuleStats.fetch(@mihomo)
+      return { "available" => false } unless result[:available]
+
+      {
+        "available" => true,
+        "total" => result[:total],
+        "by_rule" => Array(result[:by_rule]).map do |row|
+          {
+            "rule" => row[:rule],
+            "type" => row[:type],
+            "count" => row[:count],
+            "upload" => row[:upload],
+            "download" => row[:download]
+          }
+        end
+      }
+    end
+
+    # Local freshness of the providers the user is looking at (draft
+    # when one exists, else live), resolved against the runtime
+    # config's directory. No network access.
+    def provider_health(_payload = {})
+      draft = @draft_store.read
+      providers =
+        if draft
+          heal_empty_mappings(draft)
+          Array(draft["providers"])
+        else
+          Array(@editor.load.providers)
+        end
+      config_dir = File.dirname(runtime_config_path)
+      rows = ProviderHealth.report(providers, config_dir)
+      {
+        "providers" => rows.map do |row|
+          {
+            "name" => row[:name],
+            "updated_at" => row[:updated_at],
+            "entries" => row[:entries],
+            "stale" => row[:stale],
+            "interval" => row[:interval]
+          }
+        end
+      }
+    end
+
+    def backups(_payload = {})
+      { "backups" => BackupHistory.list(backup_dir) }
+    end
+
+    # Redacted diff of what restoring this backup would change:
+    # before = live pair verbatim, after = backup pair. DiffBuilder
+    # redacts provider URLs/secrets in both the structured changes
+    # and the unified text.
+    def backup_diff(payload)
+      id, texts = read_backup!(payload)
+      snapshot = @editor.load
+      before = {
+        "rules_text" => snapshot.rules_text.to_s,
+        "filters_text" => snapshot.filters_text.to_s
+      }
+      diff = @diff_builder.build(before, texts)
+      { "id" => id, "diff" => diff, "identical" => diff["identical"] }
+    end
+
+    # Restore goes through the exact apply safety path: the backup
+    # texts become the candidate, ApplyManager takes a fresh backup
+    # of the current live pair, core-tests the candidate, journals,
+    # writes atomically, reloads, health/group/provider checks, and
+    # rolls back on failure. Never a raw overwrite. The current
+    # draft (if any) is bound by revision and discarded on success,
+    # like an applied draft -- it describes the pre-restore live
+    # config and would be stale afterwards.
+    def backup_restore(payload)
+      _id, texts = read_backup!(payload)
+      backup_snapshot = begin
+        FileEditor.parse_pair(texts["rules_text"], texts["filters_text"])
+      rescue FileEditor::InvalidSection
+        raise Conflict.new("backup_invalid", "backup contents are not a valid rules pair")
+      end
+      snapshot = @editor.load
+      existing = @draft_store.read
+      candidate = {
+        "rules_text" => texts["rules_text"],
+        "filters_text" => texts["filters_text"],
+        "base_digest" => snapshot.digest,
+        # nil means "no draft expected": ApplyManager aborts if a
+        # draft appears before the lock, instead of discarding a
+        # draft nobody confirmed losing.
+        "draft_revision" => existing ? existing["revision"] : nil,
+        "required_groups" => Array(backup_snapshot.rules)
+          .select { |rule| rule.fetch("enabled", true) }
+          .map { |rule| rule["target"].to_s }
+          .reject { |target| target.empty? || Validator::BUILTIN_TARGETS.include?(target) }
+          .uniq,
+        "changed_providers" => changed_provider_names(
+          snapshot.to_draft, backup_snapshot.to_draft
+        )
+      }
+      start_candidate_apply(candidate)
+    end
+
+    # Redacted export envelope of the current draft (or live config
+    # when no draft exists). Secrets are placeholders; see
+    # DraftTransfer for the round-trip contract.
+    def draft_export(_payload = {})
+      draft = @draft_store.read
+      data =
+        if draft
+          heal_empty_mappings(draft)
+          draft
+        else
+          @editor.load.to_draft
+        end
+      DraftTransfer.export(data)
+    rescue ArgumentError
+      raise Conflict.new("draft_export_failed", "draft cannot be exported")
+    end
+
+    # Import replaces the draft only -- never the live config. The
+    # normalized draft goes through the existing save path, so
+    # provider secret placeholders are restored from live/existing
+    # sources and unmanaged layout stays server-owned. A stale
+    # existing draft (base no longer matches live) is discarded
+    # first: the import is an explicit replace, and a stale draft
+    # could never be saved or applied anyway.
+    def draft_import(payload)
+      unless payload.is_a?(Hash)
+        raise Conflict.new("invalid_draft_import", "import payload must be an object")
+      end
+
+      incoming = payload.key?("draft") ? payload["draft"] : payload
+      normalized = DraftTransfer.normalize(incoming)
+      unless normalized
+        raise Conflict.new(
+          "invalid_draft_import",
+          "file is not a valid Rules Studio draft export"
+        )
+      end
+      validate_save_shape({ "draft" => normalized })
+      manager.with_draft_edit_lock do
+        snapshot = @editor.load
+        existing = @draft_store.read
+        if existing && existing["base_digest"].to_s != snapshot.digest
+          @draft_store.discard(existing["revision"])
+          existing = nil
+        end
+        saved = save_draft_locked(
+          "base_digest" => snapshot.digest,
+          "revision" => existing ? existing["revision"] : nil,
+          "draft" => normalized
+        )
+        {
+          "imported" => true,
+          "revision" => saved["revision"],
+          "summary" => {
+            "rules" => Array(saved["rules"]).length,
+            "providers" => Array(saved["providers"]).length,
+            "fake_ip_filters" => Array(saved["fake_ip_filters"]).length
+          },
+          "draft" => saved
+        }
+      end
+    end
+
     private
+
+    def backup_dir
+      BACKUP_DIR
+    end
+
+    # [id, {"rules_text"=>, "filters_text"=>}] or a structured
+    # conflict. The id is the only client input and is validated by
+    # BackupHistory's strict pattern -- no client paths anywhere.
+    def read_backup!(payload)
+      id = payload.is_a?(Hash) ? payload["id"] : nil
+      unless BackupHistory.valid_id?(id)
+        raise Conflict.new("invalid_backup_id", "backup id is invalid")
+      end
+
+      texts = BackupHistory.read(backup_dir, id)
+      unless texts
+        raise Conflict.new("backup_not_found", "backup does not exist or is incomplete")
+      end
+
+      [id, texts]
+    end
+
+    def shadow_warnings_for(rules)
+      rules = Array(rules)
+      ShadowRules.analyze(rules).map do |warning|
+        {
+          "index" => warning[:index],
+          "shadowed_by" => warning[:shadowed_by],
+          "code" => warning[:code],
+          "message" => warning[:message],
+          "id" => rule_id_at(rules, warning[:index]),
+          "shadowed_by_id" => rule_id_at(rules, warning[:shadowed_by])
+        }
+      end
+    end
+
+    def rule_id_at(rules, index)
+      rule = rules[index]
+      rule.is_a?(Hash) ? rule["id"] : nil
+    end
+
+    def shadow_findings(rules)
+      shadow_warnings_for(rules).map do |warning|
+        {
+          "level" => "warning",
+          "severity" => "warning",
+          "path" => "rules[#{warning["index"]}]",
+          "code" => "shadowed_rule",
+          "message" => warning["message"]
+        }
+      end
+    end
 
     def require_draft
       draft = @draft_store.read || raise(Conflict.new("no_draft", "draft does not exist"))

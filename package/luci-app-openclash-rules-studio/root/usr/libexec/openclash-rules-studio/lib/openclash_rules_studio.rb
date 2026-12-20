@@ -9,7 +9,12 @@ require_relative "rule_tester"
 require_relative "diff_builder"
 require_relative "candidate_builder"
 require_relative "apply_manager"
+require_relative "backup_history"
+require_relative "draft_transfer"
+require_relative "provider_health"
+require_relative "rule_stats"
 require_relative "self_updater"
+require_relative "shadow_rules"
 require_relative "application"
 
 module OpenclashRulesStudio
@@ -33,6 +38,13 @@ module OpenclashRulesStudio
            when "test-rule" then application.test_rule(payload)
            when "apply" then application.apply_async(payload)
            when "apply-status" then application.apply_status(payload)
+           when "rule-stats" then application.rule_stats(payload)
+           when "provider-health" then application.provider_health(payload)
+           when "backups" then application.backups(payload)
+           when "backup-diff" then application.backup_diff(payload)
+           when "backup-restore" then application.backup_restore(payload)
+           when "draft-export" then application.draft_export(payload)
+           when "draft-import" then application.draft_import(payload)
            else
              return {
                "ok" => false,

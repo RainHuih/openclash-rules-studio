@@ -128,17 +128,17 @@ test("library-items-added creates every Provider and RULE-SET atomically in orde
   const entries = [
     {
       provider: {
-        id: "p-linkedin",
-        name: "LinkedIn",
+        id: "p-example-service",
+        name: "ExampleService",
         type: "http",
         behavior: "classical",
         format: "yaml",
-        url: "https://example.com/LinkedIn.yaml",
-        path: "./rule_provider/LinkedIn.yaml",
+        url: "https://example.com/ExampleService.yaml",
+        path: "./rule_provider/ExampleService.yaml",
         interval: 86400,
         proxy: "DIRECT"
       },
-      target: "🌐 社交媒体"
+      target: "🌐 Example Group A"
     },
     {
       provider: {
@@ -162,10 +162,10 @@ test("library-items-added creates every Provider and RULE-SET atomically in orde
     position: { mode: "before", beforeId: "existing" }
   });
 
-  assert.deepEqual(added.draft.providers.map((provider) => provider.name), ["LinkedIn", "GitHub"]);
+  assert.deepEqual(added.draft.providers.map((provider) => provider.name), ["ExampleService", "GitHub"]);
   assert.deepEqual(
     added.draft.rules.map((rule) => rule.type === "RULE-SET" ? `${rule.payload}:${rule.target}` : "existing"),
-    ["LinkedIn:🌐 社交媒体", "GitHub:🚀 GitHub", "existing"]
+    ["ExampleService:🌐 Example Group A", "GitHub:🚀 GitHub", "existing"]
   );
   assert.equal(added.dirty, true);
 });
@@ -177,13 +177,13 @@ test("re-adding a library provider after deleting it mints a unique rule id", ()
   });
   const entry = {
     provider: {
-      id: "library-linkedin-standard",
-      name: "LinkedIn",
+      id: "library-example-service-standard",
+      name: "ExampleService",
       type: "http",
       behavior: "classical",
       format: "yaml",
-      url: "https://example.com/LinkedIn.yaml",
-      path: "./rule_provider/LinkedIn.yaml",
+      url: "https://example.com/ExampleService.yaml",
+      path: "./rule_provider/ExampleService.yaml",
       interval: 86400,
       proxy: "DIRECT"
     },

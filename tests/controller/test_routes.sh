@@ -13,7 +13,7 @@ view="package/luci-app-openclash-rules-studio/root/usr/lib/lua/luci/view/opencla
   exit 1
 }
 
-for action in state library about check-update self-update save-draft discard-draft validate preview test-provider test-rule apply apply-status; do
+for action in state library about check-update self-update save-draft discard-draft validate preview test-provider test-rule apply apply-status rule-stats provider-health backups backup-diff backup-restore draft-export draft-import; do
   grep -Fq "action_${action//-/_}" "$controller" || {
     echo "missing route handler: $action"
     exit 1
@@ -81,6 +81,18 @@ grep -Fq 'ORPHAN_TEMP_MAX_AGE = 3600' "$controller" || {
 }
 grep -Fq 'local owned = existing and existing.token' "$controller" || {
   echo "spawn failure must not overwrite another apply's owned status"
+  exit 1
+}
+grep -Fq '"api", "backup-restore"}, post("action_backup_restore")' "$controller" || {
+  echo "backup-restore must be a POST route (CSRF guard via read_json_body)"
+  exit 1
+}
+grep -Fq '"api", "draft-import"}, post("action_draft_import")' "$controller" || {
+  echo "draft-import must be a POST route (CSRF guard via read_json_body)"
+  exit 1
+}
+grep -Fq '"api", "rule-stats"}, call("action_rule_stats")' "$controller" || {
+  echo "rule-stats must use an authenticated GET route"
   exit 1
 }
 echo "controller routes: ok"

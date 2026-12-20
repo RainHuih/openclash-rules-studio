@@ -7,11 +7,11 @@ class LibraryCatalogTest < Minitest::Test
 
     |🧪Global|  |  |
     | ---- | ---- | ---- |
-    |[领英](https://github.com/blackmatrix7/ios_rule_script/tree/master/rule/Clash/LinkedIn) |[游戏下载](https://github.com/blackmatrix7/ios_rule_script/tree/master/rule/Clash/Game/GameDownload) |
+    |[示例服务](https://github.com/blackmatrix7/ios_rule_script/tree/master/rule/Clash/ExampleService) |[游戏下载](https://github.com/blackmatrix7/ios_rule_script/tree/master/rule/Clash/Game/GameDownload) |
 
     |🧪Reject|  |  |
     | ---- | ---- | ---- |
-    |[领英再次出现](https://github.com/blackmatrix7/ios_rule_script/tree/master/rule/Clash/LinkedIn) |
+    |[示例服务再次出现](https://github.com/blackmatrix7/ios_rule_script/tree/master/rule/Clash/ExampleService) |
   MARKDOWN
 
   def setup
@@ -36,17 +36,17 @@ class LibraryCatalogTest < Minitest::Test
     assert_equal 2, result["categories"].length
     assert_equal 2, result["items"].length
 
-    linkedin = result["items"].find { |item| item["name"] == "LinkedIn" }
-    assert_equal "领英", linkedin["title"]
-    assert_equal %w[global reject], linkedin["categories"]
-    assert_equal "rule/Clash/LinkedIn/LinkedIn.yaml", linkedin["source_path"]
+    example_service = result["items"].find { |item| item["name"] == "ExampleService" }
+    assert_equal "示例服务", example_service["title"]
+    assert_equal %w[global reject], example_service["categories"]
+    assert_equal "rule/Clash/ExampleService/ExampleService.yaml", example_service["source_path"]
     assert_equal(
-      "https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Clash/LinkedIn/LinkedIn.yaml",
-      linkedin["standard_url"]
+      "https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Clash/ExampleService/ExampleService.yaml",
+      example_service["standard_url"]
     )
     assert_equal(
-      "https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Clash/LinkedIn/LinkedIn_No_Resolve.yaml",
-      linkedin["no_resolve_url"]
+      "https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Clash/ExampleService/ExampleService_No_Resolve.yaml",
+      example_service["no_resolve_url"]
     )
 
     nested = result["items"].find { |item| item["name"] == "GameDownload" }

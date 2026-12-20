@@ -87,26 +87,26 @@ class DiffBuilderTest < Minitest::Test
   def test_provider_lines_do_not_report_unchanged_rules_as_reordered
     before = <<~YAML
       rule-providers:
-        AppleFlow:
+        ProviderA:
           type: file
           behavior: classical
-          path: ./rule_provider/AppleFlow.yaml
+          path: ./rule_provider/ProviderA.yaml
           format: yaml
       rules:
-          - RULE-SET,AppleFlow,DIRECT
+          - RULE-SET,ProviderA,DIRECT
     YAML
     after = <<~YAML
       rule-providers:
-        AppleFlow:
+        ProviderA:
           type: http
           behavior: classical
-          url: https://example.com/AppleFlow.yaml
-          path: ./rule_provider/AppleFlow.yaml
+          url: https://example.com/ProviderA.yaml
+          path: ./rule_provider/ProviderA.yaml
           interval: 86400
           format: yaml
           proxy: DIRECT
       rules:
-          - RULE-SET,AppleFlow,DIRECT
+          - RULE-SET,ProviderA,DIRECT
     YAML
 
     diff = @builder.build(

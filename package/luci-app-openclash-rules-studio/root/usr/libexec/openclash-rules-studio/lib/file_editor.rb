@@ -111,6 +111,30 @@ module OpenclashRulesStudio
       @filters_path = filters_path
     end
 
+    # Parse an in-memory rules/filters pair (e.g. a backup) into a
+    # Snapshot without touching the filesystem. Raises
+    # InvalidSection exactly like #load does for a malformed pair.
+    def self.parse_pair(rules_text, filters_text)
+      editor = new(nil, nil)
+      parsed_rules = editor.send(:parse_rules_file, rules_text.to_s)
+      parsed_filters = editor.send(:parse_filters_file, filters_text.to_s)
+      Snapshot.new(
+        digest: Digest::SHA256.hexdigest("#{rules_text}\0#{filters_text}"),
+        rules_text: rules_text,
+        filters_text: filters_text,
+        rules: parsed_rules["rules"],
+        providers: parsed_rules["providers"],
+        filters: parsed_filters["filters"],
+        unmanaged: {
+          "prefix" => parsed_rules["prefix"],
+          "rules" => parsed_rules["unmanaged"],
+          "providers" => parsed_rules["provider_unmanaged"],
+          "filters" => parsed_filters["unmanaged"],
+          "suffix" => parsed_rules["suffix"]
+        }
+      )
+    end
+
     def load
       rules_text = read_capped(@rules_path, MAX_RULES_BYTES, "rules")
       filters_text = read_capped(@filters_path, MAX_FILTERS_BYTES, "fake-ip filters")

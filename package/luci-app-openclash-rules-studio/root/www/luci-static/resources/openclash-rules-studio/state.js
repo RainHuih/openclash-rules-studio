@@ -1,5 +1,5 @@
-import { normalizeFilters } from "./filters.js?v=0.1.1-r21";
-import { resolveRulePosition } from "./providers.js?v=0.1.1-r21";
+import { normalizeFilters } from "./filters.js?v=0.1.1-r21.1";
+import { resolveRulePosition } from "./providers.js?v=0.1.1-r21.1";
 
 function clone(value) {
   return JSON.parse(JSON.stringify(value));
@@ -88,7 +88,8 @@ export const DRAFT_EDIT_ACTIONS = Object.freeze([
   "rule-edited",
   "rule-deleted",
   "rule-toggled",
-  "rule-moved"
+  "rule-moved",
+  "rules-batch"
 ]);
 
 export function isDraftEditAction(type) {
@@ -153,6 +154,7 @@ export function createInitialState() {
     notice: null,
     focusRuleId: null,
     ruleQuery: "",
+    shadowWarnings: [],
     activeTab: "rules",
     library: {
       phase: "idle",
@@ -189,6 +191,7 @@ export function reduce(current, action) {
         revision: action.revision ?? null,
         digest: action.digest ?? null,
         groups: action.groups || current.groups,
+        shadowWarnings: clone(action.shadowWarnings || []),
         notice: null,
         focusRuleId: null
       };
@@ -410,6 +413,15 @@ export function reduce(current, action) {
       rules.splice(index, 0, rule);
       return withDraft(current, { ...current.draft, rules }, { focusRuleId: action.id });
     }
+    case "rules-batch": {
+      const rules = applyRuleBatch(
+        current.draft.rules, action.ids, action.operation
+      );
+      // No effective change (empty selection, already enabled, same
+      // target): not a mutation, so no dirty flag / autosave.
+      if (rules === current.draft.rules) return current;
+      return withDraft(current, { ...current.draft, rules });
+    }
     case "draft-saved":
       return {
         ...current,
@@ -436,6 +448,48 @@ export function reduce(current, action) {
     default:
       return current;
   }
+}
+
+// One batch mutation over the selected rules: set-target, enable,
+// disable or delete. Returns the original array reference when
+// nothing would change, so the reducer can skip the dirty/autosave
+// cycle. Unknown ids and unknown operations change nothing.
+export function applyRuleBatch(rules, ids, operation) {
+  const selected = new Set(Array.isArray(ids) ? ids : []);
+  if (!selected.size || !operation) return rules;
+  let changed = false;
+  let next;
+  switch (operation.kind) {
+    case "delete":
+      next = rules.filter((rule) => !selected.has(rule.id));
+      changed = next.length !== rules.length;
+      break;
+    case "enable":
+    case "disable": {
+      const enabled = operation.kind === "enable";
+      next = rules.map((rule) => {
+        if (!selected.has(rule.id) || (rule.enabled !== false) === enabled) {
+          return rule;
+        }
+        changed = true;
+        return { ...rule, enabled };
+      });
+      break;
+    }
+    case "set-target": {
+      const target = String(operation.target || "");
+      if (!target) return rules;
+      next = rules.map((rule) => {
+        if (!selected.has(rule.id) || rule.target === target) return rule;
+        changed = true;
+        return { ...rule, target };
+      });
+      break;
+    }
+    default:
+      return rules;
+  }
+  return changed ? next : rules;
 }
 
 // A null value in provider changes means "field no longer applies"

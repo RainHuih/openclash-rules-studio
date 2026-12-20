@@ -199,6 +199,47 @@ export function insertRulePosition(rules, position) {
   return resolveRulePosition(rules, position).index;
 }
 
+// --- provider health (local cache freshness from the backend) ---
+
+export function formatRelativeTime(iso, nowMs = Date.now()) {
+  const then = Date.parse(iso || "");
+  if (!Number.isFinite(then)) return "";
+  const seconds = Math.max(0, Math.floor((nowMs - then) / 1000));
+  if (seconds < 60) return "just now";
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h ago`;
+  const days = Math.floor(hours / 24);
+  return days === 1 ? "1d ago" : `${days}d ago`;
+}
+
+// One health line per provider: {text, stale} or null when there is
+// no health row (endpoint unavailable -> line hidden, like badges).
+export function providerHealthLine(health, nowMs = Date.now()) {
+  if (!health) return null;
+  const parts = [];
+  if (health.updated_at) {
+    parts.push(`Updated ${formatRelativeTime(health.updated_at, nowMs)}`);
+  } else if (health.stale) {
+    parts.push("Not downloaded yet");
+  }
+  if (health.entries !== null && health.entries !== undefined) {
+    parts.push(health.entries === 1 ? "1 entry" : `${health.entries} entries`);
+  }
+  if (health.stale) parts.push("Stale");
+  if (!parts.length) return null;
+  return { text: parts.join(" \u00b7 "), stale: Boolean(health.stale) };
+}
+
+export function providerHealthByName(rows) {
+  const byName = new Map();
+  (Array.isArray(rows) ? rows : []).forEach((row) => {
+    if (row?.name) byName.set(row.name, row);
+  });
+  return byName;
+}
+
 export function renderProvider(provider) {
   // One cell per PROVIDER_COLUMNS entry (Actions is appended by the
   // workspace as the last cell) so rows align under the header.
@@ -246,10 +287,19 @@ export function renderProvidersWorkspace(state, handlers) {
     empty.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 5a2 2 0 0 1 2-2h13v16H6a2 2 0 0 0-2 2z"/><path d="M4 19a2 2 0 0 1 2-2h13"/></svg><p>No rule lists yet. Add one from a URL or the Library.</p>';
     list.appendChild(empty);
   }
+  const healthByName = providerHealthByName(state.providerHealth);
   state.draft.providers.forEach((provider) => {
     const wrapper = document.createElement("div");
     wrapper.innerHTML = renderProvider(provider);
     const card = wrapper.firstElementChild;
+    const health = providerHealthLine(healthByName.get(provider.name));
+    if (health) {
+      const line = document.createElement("span");
+      line.className = `rs-provider-health${health.stale ? " is-stale" : ""}`;
+      line.textContent = health.text;
+      card.classList.add("has-health");
+      card.appendChild(line);
+    }
     const actions = document.createElement("div");
     actions.className = "rs-row-actions rs-provider-actions";
     const testButton = actionButton("Test", "Test provider source", async () => {

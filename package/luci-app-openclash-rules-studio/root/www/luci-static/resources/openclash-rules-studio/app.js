@@ -1,6 +1,6 @@
-import { request } from "./api.js?v=0.1.1-r21";
-import { createInitialState, draftNeedsSave, duplicateProviderName, hasUnsavedWork, isDraftEditAction, reduce } from "./state.js?v=0.1.1-r21";
-import { renderRulesWorkspace, ruleTypeOptions, targetOptions } from "./rules.js?v=0.1.1-r21";
+import { request } from "./api.js?v=0.1.1-r21.1";
+import { createInitialState, draftNeedsSave, duplicateProviderName, hasUnsavedWork, isDraftEditAction, reduce } from "./state.js?v=0.1.1-r21.1";
+import { renderRulesWorkspace, ruleTypeOptions, targetOptions } from "./rules.js?v=0.1.1-r21.1";
 import {
   buildRuleListPath,
   findRuleListConflict,
@@ -10,8 +10,8 @@ import {
   providerFormatOptions,
   providerTypeOptions,
   renderProvidersWorkspace
-} from "./providers.js?v=0.1.1-r21";
-import { renderFiltersWorkspace } from "./filters.js?v=0.1.1-r21";
+} from "./providers.js?v=0.1.1-r21.1";
+import { renderFiltersWorkspace } from "./filters.js?v=0.1.1-r21.1";
 import {
   createLibraryProvider,
   defaultLibraryDownloadProxy,
@@ -21,7 +21,7 @@ import {
   libraryVariants,
   renderLibraryWorkspace,
   suggestLibraryTarget
-} from "./library.js?v=0.1.1-r21";
+} from "./library.js?v=0.1.1-r21.1";
 import {
   applyRequestBody,
   canApply,
@@ -35,10 +35,11 @@ import {
   renderApplyReview,
   reviewState,
   syncReviewWithDraft
-} from "./review.js?v=0.1.1-r21";
-import { WORKSPACE_TABS, shouldLoadLibrary } from "./tabs.js?v=0.1.1-r21";
-import { renderAboutWorkspace } from "./about.js?v=0.1.1-r21";
-import { normalizeTestResult, renderTesterWorkspace } from "./tester.js?v=0.1.1-r21";
+} from "./review.js?v=0.1.1-r21.1";
+import { WORKSPACE_TABS, shouldLoadLibrary } from "./tabs.js?v=0.1.1-r21.1";
+import { renderAboutWorkspace } from "./about.js?v=0.1.1-r21.1";
+import { normalizeTestResult, renderTesterWorkspace } from "./tester.js?v=0.1.1-r21.1";
+import { backupDiffSummary, formatBackupTime, renderBackupsWorkspace } from "./backups.js?v=0.1.1-r21.1";
 
 const root = document.getElementById("rules-studio");
 const content = document.getElementById("rs-content");
@@ -54,6 +55,7 @@ const TAB_ICONS = {
   providers: '<path d="M4 5a2 2 0 0 1 2-2h13v16H6a2 2 0 0 0-2 2z"/><path d="M4 19a2 2 0 0 1 2-2h13"/>',
   library: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M8 4v16"/>',
   filters: '<path d="M4 5h16l-6 7v5l-4 2v-7z"/>',
+  backups: '<path d="M12 3v12m0 0 4-4m-4 4-4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>',
   about: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/>'
 };
 
@@ -114,6 +116,16 @@ let libraryRequestId = 0;
 // older draft must not overwrite newer review state.
 const reviewGate = createRequestGate();
 let aboutView = { info: null, update: null, checking: false, confirmingUpdate: false, updating: false, updateResult: null };
+// Lazily loaded per-tab data. Rule stats / provider health failures
+// degrade to hidden badges/lines, never to an error notice.
+let ruleStatsView = { phase: "idle", stats: null };
+let providerHealthView = { phase: "idle", rows: [] };
+let backupsView = { phase: "idle", backups: [], error: null, restoringId: null, result: null };
+let selectMode = false;
+let selectedRuleIds = new Set();
+// True while a draft import is in flight: autosave must not write
+// the pre-import local draft over the imported one.
+let importingDraft = false;
 let testerView = { query: "", testing: false, result: null, error: null };
 let applyButton = null;
 let discardButton = null;
@@ -127,6 +139,10 @@ function dispatch(action) {
   }
   const draftBefore = state.draft;
   state = reduce(state, action);
+  if (selectedRuleIds.size) {
+    const existing = new Set(state.draft.rules.map((rule) => rule.id));
+    selectedRuleIds = new Set([...selectedRuleIds].filter((id) => existing.has(id)));
+  }
   if (state.draft !== draftBefore) {
     // Any draft change (edit, load, discard reload) invalidates
     // in-flight validate/preview responses and clears the previous
@@ -148,11 +164,11 @@ function dispatch(action) {
 // no manual Save step. A failed autosave surfaces as a notice and is
 // retried on the next edit or when Apply saves first.
 function scheduleAutosave() {
-  if (state.applying || state.loading) return;
+  if (state.applying || state.loading || importingDraft) return;
   clearTimeout(autosaveTimer);
   autosaveTimer = setTimeout(() => {
     autosaveTimer = null;
-    if (state.applying || state.loading || !state.dirty) return;
+    if (state.applying || state.loading || importingDraft || !state.dirty) return;
     saveDraft().catch((error) => {
       // Duplicate-provider rejection already dispatched its notice.
       if (!/already exists/.test(error?.message || "")) reportError(error);
@@ -209,15 +225,23 @@ function render() {
   content.appendChild(tabs);
 
   if (state.activeTab === "rules") {
-    content.appendChild(renderRulesWorkspace(state, ruleHandlers()));
+    content.appendChild(renderRulesWorkspace(
+      { ...state, ruleStats: ruleStatsView.stats, selectMode, selectedRuleIds },
+      ruleHandlers()
+    ));
   } else if (state.activeTab === "test") {
     content.appendChild(renderTesterWorkspace({ ...testerView, rules: state.draft.rules }, testerHandlers()));
   } else if (state.activeTab === "providers") {
-    content.appendChild(renderProvidersWorkspace(state, providerHandlers()));
+    content.appendChild(renderProvidersWorkspace(
+      { ...state, providerHealth: providerHealthView.rows },
+      providerHandlers()
+    ));
   } else if (state.activeTab === "library") {
     content.appendChild(renderLibraryWorkspace(state, libraryHandlers(), libraryView));
   } else if (state.activeTab === "filters") {
     content.appendChild(renderFiltersWorkspace(state, filterHandlers()));
+  } else if (state.activeTab === "backups") {
+    content.appendChild(renderBackupsWorkspace(backupsView, backupHandlers()));
   } else if (state.activeTab === "about") {
     content.appendChild(renderAboutWorkspace(aboutView, aboutHandlers()));
   } else {
@@ -255,6 +279,191 @@ function selectTab(tab) {
   render();
   if (enteringLibrary) loadLibrary();
   if (state.activeTab === "about" && !aboutView.info) loadAbout();
+  if (state.activeTab === "rules") loadRuleStats();
+  if (state.activeTab === "providers") loadProviderHealth();
+  if (state.activeTab === "backups") loadBackups();
+}
+
+// --- lazy per-tab data ------------------------------------------------
+
+async function loadRuleStats() {
+  if (ruleStatsView.phase === "loading") return;
+  ruleStatsView = { ...ruleStatsView, phase: "loading" };
+  try {
+    const response = await request("rule-stats", {}, { base: apiBase, token, cache: "no-store" });
+    ruleStatsView = {
+      phase: response.data?.available ? "ready" : "unavailable",
+      stats: response.data?.available ? response.data : null
+    };
+  } catch {
+    ruleStatsView = { phase: "unavailable", stats: null };
+  }
+  if (state.activeTab === "rules") render();
+}
+
+async function loadProviderHealth() {
+  if (providerHealthView.phase === "loading") return;
+  providerHealthView = { ...providerHealthView, phase: "loading" };
+  try {
+    const response = await request("provider-health", {}, { base: apiBase, token, cache: "no-store" });
+    providerHealthView = { phase: "ready", rows: response.data?.providers || [] };
+  } catch {
+    providerHealthView = { phase: "unavailable", rows: [] };
+  }
+  if (state.activeTab === "providers") render();
+}
+
+async function loadBackups() {
+  if (backupsView.phase === "loading") return;
+  backupsView = { ...backupsView, phase: "loading", error: null };
+  render();
+  try {
+    const response = await request("backups", {}, { base: apiBase, token, cache: "no-store" });
+    backupsView = { ...backupsView, phase: "ready", backups: response.data?.backups || [] };
+  } catch (error) {
+    backupsView = { ...backupsView, phase: "error", error: describeError(error) };
+  }
+  if (state.activeTab === "backups") render();
+}
+
+function backupHandlers() {
+  return {
+    refresh: () => loadBackups(),
+    diff: (backup) => openBackupDiffDialog(backup),
+    restore: (backup) => openBackupRestoreDialog(backup)
+  };
+}
+
+async function openBackupDiffDialog(backup) {
+  const dialog = document.createElement("dialog");
+  dialog.className = "rs-dialog rs-dialog-wide";
+  dialog.innerHTML = `
+    <div class="rs-dialog-form">
+      <header class="rs-dialog-header">
+        <h3>Backup diff</h3>
+        <p class="rs-muted" data-diff-summary>Loading diff\u2026</p>
+      </header>
+      <div class="rs-dialog-body">
+        <pre class="rs-backup-diff" data-diff-body hidden></pre>
+      </div>
+      <footer class="rs-dialog-actions">
+        <button type="button" data-dialog-close class="cbi-button">Close</button>
+      </footer>
+    </div>
+  `;
+  dialog.querySelector("[data-dialog-close]").addEventListener("click", () => dialog.close());
+  dialog.addEventListener("close", () => dialog.remove());
+  trapFocus(dialog);
+  document.body.appendChild(dialog);
+  dialog.showModal();
+  try {
+    const response = await request("backup-diff", {}, {
+      base: apiBase, token, cache: "no-store", query: { id: backup.id }
+    });
+    const diff = response.data?.diff;
+    dialog.querySelector("[data-diff-summary]").textContent =
+      `${formatBackupTime(backup.time)} \u2014 ${backupDiffSummary(diff)} Secrets are redacted.`;
+    const body = dialog.querySelector("[data-diff-body]");
+    if (diff?.unified) {
+      body.textContent = diff.unified;
+      body.hidden = false;
+    }
+  } catch (error) {
+    dialog.querySelector("[data-diff-summary]").textContent = describeError(error);
+  }
+}
+
+function openBackupRestoreDialog(backup) {
+  if (state.applying || backupsView.restoringId) return;
+  const dialog = document.createElement("dialog");
+  dialog.className = "rs-dialog";
+  dialog.innerHTML = `
+    <div class="rs-dialog-form">
+      <header class="rs-dialog-header">
+        <h3>Restore backup?</h3>
+      </header>
+      <div class="rs-dialog-body">
+        <p data-restore-text></p>
+      </div>
+      <footer class="rs-dialog-actions">
+        <button type="button" data-dialog-cancel class="cbi-button">Cancel</button>
+        <button type="button" data-dialog-confirm class="cbi-button cbi-button-apply">Restore</button>
+      </footer>
+    </div>
+  `;
+  dialog.querySelector("[data-restore-text]").textContent =
+    `The live configuration will be replaced by the backup from ` +
+    `${formatBackupTime(backup.time)}. A fresh backup of the current ` +
+    `configuration is saved first, and the restore rolls back ` +
+    `automatically if validation or reload fails.` +
+    (state.revision || state.dirty
+      ? " The current draft will be discarded."
+      : "");
+  dialog.querySelector("[data-dialog-cancel]").addEventListener("click", () => dialog.close("cancel"));
+  dialog.querySelector("[data-dialog-confirm]").addEventListener("click", () => {
+    dialog.close("confirm");
+    restoreBackup(backup).catch(reportError);
+  });
+  dialog.addEventListener("close", () => dialog.remove());
+  trapFocus(dialog);
+  document.body.appendChild(dialog);
+  dialog.showModal();
+}
+
+async function restoreBackup(backup) {
+  if (state.applying || backupsView.restoringId) return;
+  // Settle any pending autosave first so the draft revision the
+  // backend binds is the one the user just confirmed discarding.
+  clearTimeout(autosaveTimer);
+  autosaveTimer = null;
+  if (savePromise) {
+    try { await savePromise; } catch { /* restore proceeds; backend re-checks */ }
+  }
+  backupsView = { ...backupsView, restoringId: backup.id, result: null };
+  review = reviewState({
+    applying: true, phase: "applying", message: "Restoring backup\u2026"
+  });
+  dispatch({ type: "apply-started" });
+  let token = null;
+  try {
+    const response = await request("backup-restore", { id: backup.id }, { base: apiBase, token });
+    token = response.data?.token || null;
+    if (response.data?.state === "success") {
+      review = reviewState({ phase: "success", message: "Backup restored." });
+    }
+  } catch (error) {
+    const definitive = Boolean(error?.status && error?.code && error.code !== "request_timeout");
+    if (definitive) {
+      backupsView = { ...backupsView, restoringId: null, result: describeError(error) };
+      review = reviewState();
+      dispatch({ type: "apply-finished" });
+      dispatch({ type: "notice", notice: { level: "error", message: describeError(error) } });
+      return;
+    }
+    // Ambiguous outcome: stay locked and let apply-status decide.
+    review = reviewState({
+      applying: true, phase: "applying",
+      message: `Restore outcome unknown (${describeError(error)}). ` +
+        "Editing stays locked until apply-status confirms the result\u2026"
+    });
+    render();
+  }
+  if (review.phase !== "success") {
+    review = await pollApplyUntilTerminal(token);
+  }
+  const success = review.phase === "success";
+  const message = success
+    ? "Backup restored."
+    : review.message || "Backup restore failed.";
+  backupsView = { ...backupsView, restoringId: null, result: message };
+  review = reviewState();
+  dispatch({ type: "apply-finished" });
+  if (success) await load();
+  dispatch({
+    type: "notice",
+    notice: { level: success ? "success" : "error", message }
+  });
+  if (state.activeTab === "backups") loadBackups();
 }
 
 function providerHandlers() {
@@ -1098,8 +1307,149 @@ function ruleHandlers() {
     remove: (id) => dispatch({ type: "rule-deleted", id }),
     move: (id, index) => dispatch({ type: "rule-moved", id, index }),
     search: (query) => dispatch({ type: "rule-search", query }),
-    refresh: () => render()
+    refresh: () => render(),
+    toggleSelectMode: () => {
+      selectMode = !selectMode;
+      if (!selectMode) selectedRuleIds = new Set();
+      render();
+    },
+    toggleSelected: (id) => {
+      selectedRuleIds = new Set(selectedRuleIds);
+      if (selectedRuleIds.has(id)) selectedRuleIds.delete(id);
+      else selectedRuleIds.add(id);
+      render();
+    },
+    batch: (operation) => {
+      if (!selectedRuleIds.size) return;
+      if (operation.kind === "set-target" && !operation.target) {
+        dispatch({
+          type: "notice",
+          notice: { level: "warning", message: "Choose a target policy group first." }
+        });
+        return;
+      }
+      if (operation.kind === "delete" &&
+          !window.confirm(`Delete ${selectedRuleIds.size} selected rules?`)) {
+        return;
+      }
+      // One dispatch = one draft mutation = one autosave.
+      dispatch({ type: "rules-batch", ids: [...selectedRuleIds], operation });
+    },
+    exportDraft: () => exportDraft().catch(reportError),
+    importDraft: (file) => importDraftFile(file).catch(reportError)
   };
+}
+
+async function exportDraft() {
+  // Export what is on screen: settle unsaved edits into the draft
+  // first (the backend exports the saved draft or live config).
+  await saveDraft();
+  while (state.dirty) await saveDraft();
+  const response = await request("draft-export", {}, { base: apiBase, token, cache: "no-store" });
+  const blob = new Blob(
+    [JSON.stringify(response.data, null, 2)],
+    { type: "application/json" }
+  );
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "openclash-rules-studio-draft.json";
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  dispatch({
+    type: "notice",
+    notice: {
+      level: "success",
+      message: "Draft exported. Provider secrets are redacted in the file."
+    }
+  });
+}
+
+// The LuCI controller caps request bodies at 1 MiB.
+const MAX_IMPORT_BYTES = 950000;
+
+async function importDraftFile(file) {
+  if (state.applying || importingDraft) return;
+  if (file.size > MAX_IMPORT_BYTES) {
+    dispatch({
+      type: "notice",
+      notice: { level: "error", message: "Import file is too large (1 MiB limit)." }
+    });
+    return;
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(await file.text());
+  } catch {
+    dispatch({
+      type: "notice",
+      notice: { level: "error", message: "Import file is not valid JSON." }
+    });
+    return;
+  }
+  const draft = parsed?.draft && typeof parsed.draft === "object" ? parsed.draft : parsed;
+  const counts = ["rules", "providers", "fake_ip_filters"]
+    .map((key) => Array.isArray(draft?.[key]) ? draft[key].length : 0);
+  const dialog = document.createElement("dialog");
+  dialog.className = "rs-dialog";
+  dialog.innerHTML = `
+    <div class="rs-dialog-form">
+      <header class="rs-dialog-header">
+        <h3>Import draft?</h3>
+      </header>
+      <div class="rs-dialog-body">
+        <p data-import-text></p>
+      </div>
+      <footer class="rs-dialog-actions">
+        <button type="button" data-dialog-cancel class="cbi-button">Cancel</button>
+        <button type="button" data-dialog-confirm class="cbi-button cbi-button-apply">Replace draft</button>
+      </footer>
+    </div>
+  `;
+  dialog.querySelector("[data-import-text]").textContent =
+    `This replaces the current draft with ${counts[0]} rules, ` +
+    `${counts[1]} providers and ${counts[2]} Fake-IP filters from ` +
+    `the file. The live configuration is not changed; review and ` +
+    `apply the imported draft when ready.`;
+  dialog.querySelector("[data-dialog-cancel]").addEventListener("click", () => dialog.close("cancel"));
+  dialog.querySelector("[data-dialog-confirm]").addEventListener("click", () => {
+    dialog.close("confirm");
+    performDraftImport(parsed).catch(reportError);
+  });
+  dialog.addEventListener("close", () => dialog.remove());
+  trapFocus(dialog);
+  document.body.appendChild(dialog);
+  dialog.showModal();
+}
+
+async function performDraftImport(parsed) {
+  importingDraft = true;
+  clearTimeout(autosaveTimer);
+  autosaveTimer = null;
+  try {
+    if (savePromise) {
+      try { await savePromise; } catch { /* import replaces the draft anyway */ }
+    }
+    const response = await request("draft-import", { draft: parsed }, { base: apiBase, token });
+    const summary = response.data?.summary || {};
+    selectMode = false;
+    selectedRuleIds = new Set();
+    await load();
+    dispatch({
+      type: "notice",
+      notice: {
+        level: "success",
+        message: `Draft imported (${summary.rules ?? 0} rules, ` +
+          `${summary.providers ?? 0} providers, ` +
+          `${summary.fake_ip_filters ?? 0} Fake-IP filters). ` +
+          "Live configuration unchanged."
+      }
+    });
+  } finally {
+    importingDraft = false;
+  }
 }
 
 function openRuleDialog(rule = null) {
@@ -1533,9 +1883,13 @@ async function load() {
       draft: data.draft,
       digest: data.digest,
       revision: data.draft?.revision ?? null,
-      groups: data.groups
+      groups: data.groups,
+      shadowWarnings: data.shadow_warnings || []
     });
     await perceiveApplyState();
+    if (state.activeTab === "rules") loadRuleStats();
+    if (state.activeTab === "providers") loadProviderHealth();
+    if (state.activeTab === "backups") loadBackups();
   } catch (error) {
     reportError(error);
   }

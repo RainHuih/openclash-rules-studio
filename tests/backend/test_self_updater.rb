@@ -48,15 +48,28 @@ class TestSelfUpdater < Minitest::Test
     end
   end
 
-  def build(dir, fetcher:, installer: ->(_argv) { true },
-            manager: ["apk", "/sbin/apk"], current: "0.1.1-r20")
+  def build(dir, fetcher: nil, installer: ->(_argv) { true },
+            manager: ["apk", "/sbin/apk"], current: "0.1.1-r20",
+            command_runner: nil)
     SelfUpdater.new(
       lock_path: File.join(dir, "self-update.lock"),
       current_version: current,
       fetcher: fetcher,
       installer: installer,
-      package_manager: -> { manager }
+      package_manager: -> { manager },
+      command_runner: command_runner
     )
+  end
+
+  FakeStatus = Struct.new(:exitstatus) do
+    def success?
+      exitstatus == 0
+    end
+  end
+  FakeResult = Struct.new(:output, :error, :status)
+
+  def fake_result(output: "200\n", error: "", exitstatus: 0)
+    FakeResult.new(output, error, FakeStatus.new(exitstatus))
   end
 
   def test_newer_apk_release_installs
@@ -207,6 +220,102 @@ class TestSelfUpdater < Minitest::Test
         build(dir, fetcher: fetcher_for(release("v0.1.1-r21")), manager: nil).update
       end
       assert_equal "no_package_manager", error.code
+    end
+  end
+  def test_curl_failure_reports_stage_exit_and_sanitized_stderr
+    Dir.mktmpdir do |dir|
+      runner = lambda do |*_args, timeout:|
+        fake_result(output: "000\n", exitstatus: 6,
+                    error: "curl: (6) Could not resolve host: api.github.com https://x.example/?sig=secret\n")
+      end
+      error = assert_raises(Conflict) do
+        build(dir, command_runner: runner).update
+      end
+      assert_equal "download_failed", error.code
+      assert_match(/release API download failed \(curl exit 6\)/, error.message)
+      assert_match(/Could not resolve host/, error.message)
+      refute_match(/sig=secret/, error.message)
+    end
+  end
+
+  def test_transient_curl_failure_retried_once
+    Dir.mktmpdir do |dir|
+      api_calls = 0
+      base = fetcher_for(release("v0.1.1-r21"))
+      runner = lambda do |*args, timeout:|
+        url = args.last
+        dest = args[args.index("--output") + 1]
+        if url.include?("api.github.com")
+          api_calls += 1
+          if api_calls == 1
+            next fake_result(output: "000\n", exitstatus: 28,
+                             error: "curl: (28) Operation timed out")
+          end
+        end
+        base.call(url, dest, 0)
+        fake_result
+      end
+      result = build(dir, command_runner: runner).update
+      assert_equal true, result["ok"]
+      assert_equal 2, api_calls
+    end
+  end
+
+  def test_unsupported_curl_option_falls_back_to_minimal_flags
+    Dir.mktmpdir do |dir|
+      seen = []
+      base = fetcher_for(release("v0.1.1-r21"))
+      runner = lambda do |*args, timeout:|
+        seen << args
+        if args.include?("--proto-redir")
+          next fake_result(output: "", exitstatus: 2,
+                           error: "curl: option --proto-redir: is unknown")
+        end
+        base.call(args.last, args[args.index("--output") + 1], 0)
+        fake_result
+      end
+      result = build(dir, command_runner: runner).update
+      assert_equal true, result["ok"]
+      fallback = seen.find { |args| !args.include?("--proto-redir") }
+      refute_nil fallback
+      refute_includes fallback, "--noproxy"
+    end
+  end
+
+  def test_accept_header_only_sent_to_api_host
+    Dir.mktmpdir do |dir|
+      seen = []
+      base = fetcher_for(release("v0.1.1-r21"))
+      runner = lambda do |*args, timeout:|
+        seen << args
+        base.call(args.last, args[args.index("--output") + 1], 0)
+        fake_result
+      end
+      build(dir, command_runner: runner).update
+      api = seen.find { |args| args.last.include?("api.github.com") }
+      asset = seen.find { |args| args.last.include?("releases/download") }
+      assert_includes api.join(" "), "Accept: application/vnd.github+json"
+      refute_includes asset.join(" "), "application/vnd.github+json"
+    end
+  end
+
+  def test_relative_redirect_resolved_and_revalidated
+    Dir.mktmpdir do |dir|
+      calls = 0
+      base = fetcher_for(release("v0.1.1-r21"))
+      fetcher = lambda do |url, dest, max|
+        if url.include?("releases/download") && !url.end_with?(".sha256") && calls.zero?
+          calls += 1
+          File.binwrite(dest, "")
+          next [302, "/synthetic-redirect-target"]
+        end
+        if url == "https://github.com/synthetic-redirect-target"
+          File.binwrite(dest, PACKAGE_BYTES)
+          next [200, ""]
+        end
+        base.call(url, dest, max)
+      end
+      assert_equal true, build(dir, fetcher: fetcher).update["ok"]
     end
   end
 end

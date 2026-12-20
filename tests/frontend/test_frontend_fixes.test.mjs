@@ -210,9 +210,9 @@ test("special rule ids never enter a selector; autosave failure surfaces", () =>
 
 test("cache strings are r22 in app imports and main.htm", () => {
   assert.doesNotMatch(app, /r21\.[1-6]/);
-  assert.match(app, /r21\.7/);
+  assert.match(app, /r22/);
   assert.doesNotMatch(mainHtm, /r21\.[1-6]/);
-  assert.equal((mainHtm.match(/r21\.7/g) || []).length, 2);
+  assert.equal((mainHtm.match(/r22/g) || []).length, 2);
   // Every cache-busting ?v= in every frontend module and the view
   // is r22; no older leftover anywhere in the shipped frontend.
   const resources = new URL(

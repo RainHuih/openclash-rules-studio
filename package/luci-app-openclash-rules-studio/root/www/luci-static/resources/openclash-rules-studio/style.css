@@ -945,7 +945,6 @@ body[data-darkmode="false"] .rules-studio {
 .rs-apply-review .rs-unified { margin: 0; }
 
 /* ---------- rule badges, batch edit, provider health, backups ---------- */
-.rs-rule-toolbar-actions { flex-wrap: wrap; }
 .rs-rule-badges {
   grid-column: 3;
   display: flex; flex-wrap: wrap; gap: 0.35rem; align-items: center;

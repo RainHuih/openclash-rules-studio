@@ -442,6 +442,25 @@ export function nextMenuIndex(current, key, count) {
 // single row. Menu button pattern: aria-haspopup/expanded, Esc
 // closes and refocuses the button, arrows move between items,
 // Tab/outside click closes without stealing focus.
+// One document-level outside-click listener for the page lifetime;
+// each render only swaps which menu it guards, so rerenders (search
+// typing rebuilds the toolbar) never accumulate listeners.
+let activeDraftMenu = null;
+let draftMenuDocumentClickWired = false;
+function ensureDraftMenuDocumentClick() {
+  if (draftMenuDocumentClickWired) return;
+  draftMenuDocumentClickWired = true;
+  document.addEventListener("click", (event) => {
+    const active = activeDraftMenu;
+    if (!active) return;
+    if (!active.wrap.isConnected) {
+      activeDraftMenu = null;
+      return;
+    }
+    if (!active.wrap.contains(event.target)) active.close();
+  });
+}
+
 function wireDraftMenu(toolbar, handlers) {
   const wrap = toolbar.querySelector(".rs-draft-menu-wrap");
   const button = toolbar.querySelector("#rs-draft-menu-button");
@@ -467,6 +486,8 @@ function wireDraftMenu(toolbar, handlers) {
     } else if (event.key === "Escape" && isOpen()) {
       event.preventDefault();
       close(true);
+    } else if (event.key === "Tab" && isOpen()) {
+      close();
     }
   });
   menu.addEventListener("keydown", (event) => {
@@ -484,14 +505,8 @@ function wireDraftMenu(toolbar, handlers) {
   wrap.addEventListener("focusout", (event) => {
     if (!wrap.contains(event.relatedTarget)) close();
   });
-  const onDocumentClick = (event) => {
-    if (!wrap.isConnected) {
-      document.removeEventListener("click", onDocumentClick);
-      return;
-    }
-    if (!wrap.contains(event.target)) close();
-  };
-  document.addEventListener("click", onDocumentClick);
+  activeDraftMenu = { wrap, close };
+  ensureDraftMenuDocumentClick();
   toolbar.querySelector("#rs-export-draft").addEventListener("click", () => {
     close(true);
     handlers.exportDraft?.();
@@ -523,8 +538,8 @@ export function renderRulesWorkspace(state, handlers) {
       <div class="rs-draft-menu-wrap">
         <button id="rs-draft-menu-button" class="cbi-button" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="rs-draft-menu">Draft<svg class="rs-menu-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
         <div id="rs-draft-menu" class="rs-draft-menu" role="menu" aria-label="Draft actions" hidden>
-          <button id="rs-export-draft" class="rs-draft-menu-item" type="button" role="menuitem" title="Provider URL credentials and secret fields are redacted; ordinary fields are exported as typed">Export draft</button>
-          <button id="rs-import-draft" class="rs-draft-menu-item" type="button" role="menuitem">Import draft</button>
+          <button id="rs-export-draft" class="rs-draft-menu-item" type="button" role="menuitem" tabindex="-1" title="Provider URL credentials and secret fields are redacted; ordinary fields are exported as typed">Export draft</button>
+          <button id="rs-import-draft" class="rs-draft-menu-item" type="button" role="menuitem" tabindex="-1">Import draft</button>
         </div>
       </div>
       <input id="rs-import-file" type="file" accept="application/json,.json" hidden>

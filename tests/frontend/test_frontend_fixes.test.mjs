@@ -208,13 +208,13 @@ test("special rule ids never enter a selector; autosave failure surfaces", () =>
   assert.match(app, /Your edits are still unsaved/);
 });
 
-test("cache strings are r21.6 in app imports and main.htm", () => {
-  assert.doesNotMatch(app, /r21\.[1-5]/);
-  assert.match(app, /r21\.6/);
-  assert.doesNotMatch(mainHtm, /r21\.[1-5]/);
-  assert.equal((mainHtm.match(/r21\.6/g) || []).length, 2);
+test("cache strings are r21.7 in app imports and main.htm", () => {
+  assert.doesNotMatch(app, /r21\.[1-6]/);
+  assert.match(app, /r21\.7/);
+  assert.doesNotMatch(mainHtm, /r21\.[1-6]/);
+  assert.equal((mainHtm.match(/r21\.7/g) || []).length, 2);
   // Every cache-busting ?v= in every frontend module and the view
-  // is r21.6; no older leftover anywhere in the shipped frontend.
+  // is r21.7; no older leftover anywhere in the shipped frontend.
   const resources = new URL(
     "../../package/luci-app-openclash-rules-studio/root/www/luci-static/resources/openclash-rules-studio/",
     import.meta.url
@@ -223,15 +223,15 @@ test("cache strings are r21.6 in app imports and main.htm", () => {
   for (const name of readdirSync(resources)) {
     if (!name.endsWith(".js")) continue;
     const source = readFileSync(new URL(name, resources), "utf8");
-    assert.doesNotMatch(source, /r21\.[1-5]/, name);
+    assert.doesNotMatch(source, /r21\.[1-6]/, name);
     for (const match of source.matchAll(/\?v=([^"']+)/g)) {
       cacheStrings += 1;
-      assert.equal(match[1], "0.1.1-r21.6", `${name}: ${match[0]}`);
+      assert.equal(match[1], "0.1.1-r21.7", `${name}: ${match[0]}`);
     }
   }
   assert.ok(cacheStrings >= 14, `only ${cacheStrings} cache strings`);
   for (const match of mainHtm.matchAll(/\?v=([^"']+)/g)) {
-    assert.equal(match[1], "0.1.1-r21.6");
+    assert.equal(match[1], "0.1.1-r21.7");
   }
 });
 
@@ -411,11 +411,18 @@ test("Rules toolbar is one row with Export/Import in the Draft menu", () => {
   // Menu button pattern with both actions as menuitems.
   assert.match(rulesSource, /id="rs-draft-menu-button"[^>]*aria-haspopup="menu"[^>]*aria-expanded="false"[^>]*aria-controls="rs-draft-menu"/);
   assert.match(rulesSource, /id="rs-draft-menu" class="rs-draft-menu" role="menu"[^>]*hidden/);
-  assert.match(rulesSource, /id="rs-export-draft" class="rs-draft-menu-item"[^>]*role="menuitem"/);
-  assert.match(rulesSource, /id="rs-import-draft" class="rs-draft-menu-item"[^>]*role="menuitem"/);
+  assert.match(rulesSource, /id="rs-export-draft" class="rs-draft-menu-item"[^>]*role="menuitem" tabindex="-1"/);
+  assert.match(rulesSource, /id="rs-import-draft" class="rs-draft-menu-item"[^>]*role="menuitem" tabindex="-1"/);
+  // Roving focus: Tab closes from item and from the button.
+  assert.match(rulesSource, /event\.key === "Tab"[\s\S]*?close\(\);/);
+  assert.equal((rulesSource.match(/event\.key === "Tab"/g) || []).length, 2);
   // Esc closes + refocuses; outside click and focusout close.
   assert.match(rulesSource, /event\.key === "Escape"[\s\S]*?close\(true\)/);
-  assert.match(rulesSource, /document\.addEventListener\("click", onDocumentClick\)/);
+  // Single global outside-click listener, wired once; renders only
+  // swap the active menu, so listeners never accumulate.
+  assert.equal((rulesSource.match(/document\.addEventListener\("click"/g) || []).length, 1);
+  assert.match(rulesSource, /if \(draftMenuDocumentClickWired\) return;/);
+  assert.match(rulesSource, /activeDraftMenu = \{ wrap, close \};/);
   assert.match(rulesSource, /addEventListener\("focusout"/);
   const style = read(
     "../../package/luci-app-openclash-rules-studio/root/www/luci-static/resources/openclash-rules-studio/style.css"
@@ -423,4 +430,8 @@ test("Rules toolbar is one row with Export/Import in the Draft menu", () => {
   assert.match(style, /\.rs-rule-toolbar \{[^}]*flex-wrap: nowrap/);
   assert.match(style, /\.rs-rule-search \{[^}]*flex: 1 1 12rem/);
   assert.match(style, /\.rs-draft-menu \{[^}]*position: absolute/);
+  // No later rule re-enables wrapping on desktop: the only
+  // .rs-rule-toolbar-actions wrap left is inside the <=720px block.
+  assert.equal((style.match(/\.rs-rule-toolbar-actions \{ flex-wrap: wrap; \}/g) || []).length, 1);
+  assert.match(style, /@media \(max-width: 720px\) \{\s*\.rs-rule-toolbar-actions \{ flex-wrap: wrap; \}/);
 });

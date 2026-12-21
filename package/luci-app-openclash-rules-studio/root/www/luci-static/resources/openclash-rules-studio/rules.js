@@ -1,4 +1,4 @@
-import { t, tn } from "./i18n.js?v=0.1.1-r23.7";
+import { t, tn } from "./i18n.js?v=0.1.1-r24";
 
 export const RULE_COLUMNS = Object.freeze(["#", "On", "Type", "Match", "Target", "Actions"]);
 export const RULE_TYPES = Object.freeze([

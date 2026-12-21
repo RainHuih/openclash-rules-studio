@@ -248,7 +248,7 @@ test("M-F4: covered modules route main strings through t()", async () => {
   );
   for (const name of ["backups.js", "filters.js", "library.js", "review.js"]) {
     const source = read(name);
-    assert.match(source, /from "\.\/i18n\.js\?v=0\.1\.1-r23.7"/, name);
+    assert.match(source, /from "\.\/i18n\.js\?v=0\.1\.1-r24"/, name);
     assert.match(source, /\bt\("/, name);
   }
   const app = read("app.js");

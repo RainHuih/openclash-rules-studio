@@ -1,4 +1,4 @@
-import { t } from "./i18n.js?v=0.1.1-r23.7";
+import { t } from "./i18n.js?v=0.1.1-r24";
 
 // FILTER_COLUMNS stays the stable English contract; the header
 // renders through these keys.

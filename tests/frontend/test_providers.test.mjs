@@ -261,10 +261,14 @@ test("provider header and rows share one grid; source truncates", () => {
   assert.match(css, /\.rs-provider-columns \{[^}]*grid-template-columns: var\(--rs-provider-grid\)/);
   assert.match(css, /\.rs-provider-card \{[^}]*grid-template-columns: var\(--rs-provider-grid\)/);
   assert.match(css, /\.rs-provider-source \{[^}]*text-overflow: ellipsis/);
-  // Four action buttons fit: actions column widened past the old
-  // 13rem and wraps instead of overflowing.
-  assert.match(css, /--rs-provider-grid:[^;]*17\.5rem;/);
-  assert.match(css, /\.rs-provider-actions \{[^}]*flex-wrap: wrap/);
+  // Four action buttons fit on one row: widened actions column,
+  // nowrap container, compact buttons whose selector beats the
+  // LuCI button rule on specificity (device wrap regression).
+  assert.match(css, /--rs-provider-grid:[^;]*19\.5rem;/);
+  assert.match(css, /--rs-provider-grid:[^;]*16\.5rem;/);
+  assert.match(css, /\.rs-provider-actions \{[^}]*flex-wrap: nowrap/);
+  assert.match(css, /\.rules-studio \.rs-provider-actions button\.cbi-button \{[^}]*padding: 0\.25rem 0\.6rem;[^}]*white-space: nowrap/);
+  assert.doesNotMatch(css, /\.rs-provider-actions \{[^}]*flex-wrap: wrap/);
   // Refresh spinner + provider-entry rows + release notes styles.
   assert.match(css, /\.rs-spinner \{[^}]*animation: rs-spin/);
   assert.match(css, /\.rs-provider-refresh \{[^}]*inline-flex/);

@@ -1,7 +1,7 @@
 // Backups workspace: apply backups taken before each apply, with a
 // redacted diff against the live config and restore through the
 // same apply safety path (handled by the caller).
-import { t, tn } from "./i18n.js?v=0.1.1-r23.6";
+import { t, tn } from "./i18n.js?v=0.1.1-r23.7";
 
 export function formatBackupSize(bytes) {
   const size = Number(bytes) || 0;

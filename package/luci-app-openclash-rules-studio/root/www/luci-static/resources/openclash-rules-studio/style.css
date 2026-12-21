@@ -314,7 +314,8 @@ body[data-darkmode="false"] .rules-studio {
 @keyframes rs-shimmer { to { background-position: -220% 0; } }
 @media (prefers-reduced-motion: reduce) {
   .rs-loading span, .rs-library-loading span, .rs-draft-dot,
-  .rs-spinner { animation: none; }
+  .rs-provider-card:has(.rs-provider-refresh-hint) { padding-bottom: 1.7rem; }
+.rs-spinner { animation: none; }
 }
 
 /* ---------- rules ---------- */
@@ -515,7 +516,7 @@ body[data-darkmode="false"] .rules-studio {
    differently and shift Source. */
 .rs-providers-workspace {
   --rs-provider-areas: "name type source behavior interval actions";
-  --rs-provider-grid: minmax(8rem, 14rem) 5rem minmax(9rem, 1fr) 6.5rem 7rem 17.5rem;
+  --rs-provider-grid: minmax(8rem, 13rem) 5rem minmax(8rem, 1fr) 6.5rem 6rem 19.5rem;
 }
 .rs-provider-columns, .rs-filter-columns {
   display: none;
@@ -579,10 +580,13 @@ body[data-darkmode="false"] .rules-studio {
 .rs-provider-interval { grid-area: interval; font-variant-numeric: tabular-nums; }
 .rs-provider-actions {
   grid-area: actions; justify-content: flex-end;
-  flex-wrap: wrap; gap: 0.4rem; min-width: 0;
+  flex-wrap: nowrap; gap: 0.35rem; min-width: 0; position: relative;
 }
-.rs-provider-actions .cbi-button {
-  padding-inline: 0.55rem; white-space: nowrap;
+/* Specificity must beat ".rules-studio button.cbi-button" (0,2,1),
+   otherwise LuCI-sized padding wins and four buttons wrap. */
+.rules-studio .rs-provider-actions button.cbi-button {
+  flex: 0 0 auto; min-height: 1.9rem;
+  padding: 0.25rem 0.6rem; font-size: 0.86rem; white-space: nowrap;
 }
 /* Per-provider Refresh (providers.js): spinner + label while the
    core reloads that provider; disabled state comes from the
@@ -596,7 +600,7 @@ body[data-darkmode="false"] .rules-studio {
    the hint sits under the action row (title alone is invisible
    on touch). */
 .rs-provider-refresh-hint {
-  order: 5; flex-basis: 100%; text-align: right;
+  position: absolute; top: calc(100% + 0.3rem); right: 0; text-align: right;
   color: var(--rs-muted); font-size: 0.78rem; white-space: nowrap;
 }
 .rs-spinner {
@@ -889,7 +893,7 @@ body[data-darkmode="false"] .rules-studio {
   .rs-library-card { align-items: start; gap: 0.55rem 0.75rem; }
   .rs-library-card-actions { align-self: center; }
   .rs-providers-workspace {
-    --rs-provider-grid: minmax(6rem, 10rem) 4.5rem minmax(5rem, 1fr) 5.5rem 5.5rem 13.5rem;
+    --rs-provider-grid: minmax(5.5rem, 9rem) 4.5rem minmax(4.5rem, 1fr) 5rem 4.5rem 16.5rem;
   }
 }
 @media (max-width: 720px) {
@@ -913,7 +917,8 @@ body[data-darkmode="false"] .rules-studio {
     --rs-provider-grid: auto auto minmax(0, 1fr);
   }
   .rs-provider-card { align-items: center; gap: 0.3rem 0.65rem; }
-  .rs-provider-actions { flex-wrap: wrap; justify-content: flex-end; }
+  .rs-provider-actions { flex-wrap: nowrap; justify-content: flex-end; }
+  .rules-studio .rs-provider-actions button.cbi-button { padding-inline: 0.5rem; font-size: 0.82rem; }
   .rs-provider-interval { text-align: right; }
   .rs-filters-workspace { --rs-filter-grid: 2rem minmax(0, 1fr) auto; }
   .rs-filter-actions { flex-wrap: wrap; }

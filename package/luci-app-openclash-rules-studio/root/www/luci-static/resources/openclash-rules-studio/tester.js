@@ -1,6 +1,7 @@
 // Rule hit tester: enter a domain or IP (optional :port), see the
 // first definite matching rule and its target, plus any earlier
 // rules that could not be evaluated locally (GEOIP, RULE-SET, ...).
+import { t } from "./i18n.js?v=0.1.1-r23.1";
 
 export function normalizeTestResult(data) {
   if (!data || typeof data !== "object") return null;
@@ -19,7 +20,7 @@ export function normalizeTestResult(data) {
     ? data.preceding_unknowns.map((entry) => ({
         index: entry.index ?? null,
         text: String(entry.text || ""),
-        reason: String(entry.reason || "not evaluated locally")
+        reason: String(entry.reason || t("tester.notEvaluated"))
       }))
     : [];
   return {
@@ -38,12 +39,15 @@ export function normalizeTestResult(data) {
 
 export function testResultSummary(result) {
   if (!result) return "";
-  const where = result.source === "live" ? "live rules" : "saved draft";
+  const where = t(result.source === "live"
+    ? "tester.liveRules" : "tester.savedDraft");
   if (!result.matched) {
-    return `No definite match in ${where} (${result.evaluated} rules evaluated).`;
+    return t("tester.summaryNoMatch", { where, count: result.evaluated });
   }
-  const target = result.matched.target || "(no target)";
-  return `Rule #${result.matched.index} matches first in ${where} → ${target}`;
+  const target = result.matched.target || t("tester.noTarget");
+  return t("tester.summaryMatch", {
+    index: result.matched.index, where, target
+  });
 }
 
 
@@ -143,20 +147,212 @@ export function fuzzySearchRules(rules, query, limit = 50) {
 
 const DOMAIN_RULE_TYPES = new Set(["DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD"]);
 
-export function renderTesterWorkspace(view, handlers) {
+// --- provider-entry search results ---
+//
+// Backend shapes vary, so normalization accepts all of:
+//   [{provider, entry, score?}]            (also provider_name /
+//   [{provider, entries: [entry, ...]}]     providerName / name, and
+//   {providerName: [entry, ...]}            entry / provider_entry /
+//   {results|providers|entries: [...]}      matched_entry / payload /
+//   ["entry", ...]  (provider unknown)      text / value)
+// and returns [{provider, entry, score}] with score null when the
+// source did not rank the entry. Entries without text are dropped.
+export function normalizeProviderSearchResults(input) {
+  const rows = [];
+  const push = (provider, rawEntry, rawScore) => {
+    const entryObject = rawEntry && typeof rawEntry === "object" ? rawEntry : null;
+    const entry = String(
+      entryObject
+        ? entryObject.entry ?? entryObject.provider_entry ??
+          entryObject.providerEntry ?? entryObject.matched_entry ??
+          entryObject.payload ?? entryObject.text ?? entryObject.value ?? ""
+        : rawEntry ?? ""
+    ).trim();
+    if (!entry) return;
+    const scoreValue = rawScore ?? entryObject?.score;
+    const score = Number(scoreValue);
+    rows.push({
+      provider: String(
+        provider ?? entryObject?.provider ?? entryObject?.provider_name ??
+        entryObject?.providerName ?? entryObject?.name ?? ""
+      ).trim(),
+      entry,
+      score: scoreValue === null || scoreValue === undefined ||
+        !Number.isFinite(score) ? null : score
+    });
+  };
+  const walk = (value) => {
+    if (!value) return;
+    if (Array.isArray(value)) {
+      value.forEach((item) => {
+        if (item && typeof item === "object" && Array.isArray(item.entries)) {
+          const provider = item.provider ?? item.provider_name ??
+            item.providerName ?? item.name;
+          item.entries.forEach((entry) => push(provider, entry, item.score));
+        } else if (item && typeof item === "object") {
+          push(
+            item.provider ?? item.provider_name ?? item.providerName ?? item.name,
+            item,
+            item.score
+          );
+        } else {
+          push("", item, null);
+        }
+      });
+      return;
+    }
+    if (typeof value === "object") {
+      const nested = value.results ?? value.providers ?? value.entries;
+      if (nested !== undefined) {
+        walk(nested);
+        return;
+      }
+      Object.entries(value).forEach(([provider, entries]) => {
+        if (Array.isArray(entries)) entries.forEach((entry) => push(provider, entry, null));
+        else push(provider, entries, null);
+      });
+    }
+  };
+  walk(input);
+  return rows;
+}
+
+// The value a provider entry should be hit-tested with: the domain
+// or IP inside the entry, so clicking it runs the same exact test a
+// rule click runs. Handles "+.example.com" / "*.example.com"
+// (domain behavior), ".example.com", and classical entries like
+// "DOMAIN-SUFFIX,example.com" / "IP-CIDR,10.0.0.0/8,no-resolve".
+export function providerEntryTestValue(entry) {
+  let value = String(entry ?? "").trim();
+  if (!value) return "";
+  const classical = value.match(
+    /^([A-Z][A-Z0-9-]*)\s*,\s*([^,]+)(?:,.*)?$/);
+  if (classical && classical[1] !== "MATCH") {
+    value = classical[2].trim();
+  }
+  value = value.replace(/^[+*]\./, "").replace(/^\./, "");
+  return value;
+}
+
+// Merge rule hits and provider-entry hits into one ranked list.
+// Every item is tagged: rules keep {kind:"rule", index, rule, text,
+// score}, provider entries become {kind:"provider", provider, entry,
+// text, testValue, score}. Ranking is score descending; ties keep
+// rules before provider entries, then source order. Provider
+// entries without a score are scored against options.query when
+// given, else 0 (below scored rule hits, source order preserved) --
+// the UI renders the two kinds as distinct sections, so a provider
+// entry is never hidden by rule hits. Duplicates (same rule index,
+// or same provider+entry) keep only their best-scored copy.
+// options: {query, limit, ruleLimit, providerLimit}.
+export function mergeProviderSearchResults(ruleResults, providerResults, options = {}) {
+  options = options || {};
+  const rules = (Array.isArray(ruleResults) ? ruleResults : [])
+    .filter((item) => item && typeof item === "object")
+    .map((item, order) => ({
+      kind: "rule",
+      index: item.index ?? null,
+      rule: item.rule ?? null,
+      text: String(item.text ?? ruleText(item.rule)),
+      score: Number.isFinite(Number(item.score)) && item.score !== null &&
+        item.score !== undefined ? Number(item.score) : 0,
+      order
+    }));
+  const providers = normalizeProviderSearchResults(providerResults)
+    .map((item, order) => {
+      let score = item.score;
+      if (score === null && options.query) {
+        score = Math.max(
+          fuzzyScore(options.query, item.entry) ?? -Infinity,
+          fuzzyScore(options.query, providerEntryTestValue(item.entry)) ?? -Infinity
+        );
+        if (score === -Infinity) score = 0;
+      }
+      return {
+        kind: "provider",
+        provider: item.provider,
+        entry: item.entry,
+        text: item.entry,
+        testValue: providerEntryTestValue(item.entry),
+        score: score ?? 0,
+        order
+      };
+    });
+
+  const dedupe = (items, keyOf) => {
+    const best = new Map();
+    items.forEach((item) => {
+      const key = keyOf(item);
+      const previous = best.get(key);
+      if (!previous || item.score > previous.score) best.set(key, item);
+    });
+    return [...best.values()];
+  };
+  const rank = (items) => items.sort(
+    (a, b) => b.score - a.score || a.order - b.order);
+  const rankedRules = rank(dedupe(rules, (item) =>
+    item.index !== null ? `rule:${item.index}` : `rule-text:${item.text}`));
+  const rankedProviders = rank(dedupe(providers, (item) =>
+    `provider:${item.provider}\u0000${item.entry}`));
+
+  const cap = (items, limit) =>
+    Number.isFinite(limit) && limit >= 0 ? items.slice(0, limit) : items;
+  const merged = [
+    ...cap(rankedRules, options.ruleLimit),
+    ...cap(rankedProviders, options.providerLimit)
+  ].sort((a, b) =>
+    b.score - a.score ||
+    (a.kind === b.kind ? a.order - b.order : a.kind === "rule" ? -1 : 1));
+  return cap(merged, options.limit)
+    .map(({ order, ...item }) => item);
+}
+
+// Backward compatible: renderTesterWorkspace(view, handlers).
+// Provider-entry results are optional and may be passed as
+// view.providerResults or options.providerResults (options may also
+// be the results array itself); view.providerResultsQuery /
+// options.providerResultsQuery names the query they belong to
+// (defaults to view.query) so stale results are hidden once the
+// input moves on. The caller fetches them -- e.g. debounced inside
+// handlers.queryChanged, or via the optional
+// handlers.searchProviderEntries(query) notified on each keystroke
+// (pick one path, not both) -- then re-renders with the results.
+//
+// Click wiring: rule rows carry data-action="select-rule"
+// data-index data-payload; provider rows carry
+// data-action="select-provider-entry" data-provider data-entry
+// data-test-value. Clicks are handled internally by default (same
+// queryChanged + test path for both kinds); a caller that delegates
+// on those data-actions instead must not also rely on the internal
+// handler, or a click would test twice. The optional
+// handlers.providerEntrySelected({provider, entry, testValue}) is
+// a notification only; the exact test still runs.
+export function renderTesterWorkspace(view, handlers, options = {}) {
+  options = options || {};
+  const providerResults = Array.isArray(options)
+    ? options
+    : options.providerResults ?? view.providerResults;
+  const providerResultsProvided = providerResults !== undefined &&
+    providerResults !== null;
+  const providerResultsQuery = String(
+    (Array.isArray(options) ? null : options.providerResultsQuery) ??
+    view.providerResultsQuery ?? view.query ?? "");
+  const providerSearchError = Array.isArray(options)
+    ? null
+    : options.providerSearchError ?? view.providerSearchError ?? null;
   const root = document.createElement("section");
   root.className = "rs-workspace";
   root.innerHTML = `
     <div class="rs-toolbar">
       <div>
-        <h3>Rule Test</h3>
-        <p class="rs-muted">Search rules by partial text, or enter a full domain/IP (optionally :port) for an exact hit test.</p>
+        <h3>${t("tester.title")}</h3>
+        <p class="rs-muted">${t("tester.subtitle")}</p>
       </div>
     </div>
     <div class="rs-test-bar">
       <input class="rs-test-input" type="text" data-test-input
              placeholder="apple, examplecorp, www.example.com:443" autocomplete="off" spellcheck="false">
-      <button class="cbi-button cbi-button-apply" type="button" data-test-run>Test</button>
+      <button class="cbi-button cbi-button-apply" type="button" data-test-run>${t("tester.test")}</button>
     </div>
     <div data-fuzzy-results></div>
     <div data-test-result></div>
@@ -168,16 +364,37 @@ export function renderTesterWorkspace(view, handlers) {
   const fuzzyBox = root.querySelector("[data-fuzzy-results]");
   input.value = view.query || "";
   button.disabled = view.testing;
-  button.textContent = view.testing ? "Testing…" : "Test";
+  button.textContent = view.testing ? t("tester.testing") : t("tester.test");
   const run = () => handlers.test(input.value);
   button.addEventListener("click", run);
 
   // Fuzzy results update locally on each keystroke (no re-render, so
   // focus/caret stay in the input); exact hit test runs on Test/Enter.
+  // Provider-entry results arrive from the caller and are shown as a
+  // distinct section under the rule hits, only while the input still
+  // matches the query they were fetched for.
   let fuzzyResults = [];
   let activeFuzzy = -1;
   const chooseFuzzy = (entry) => {
     if (!entry) return;
+    if (entry.kind === "provider") {
+      // Same handler path as a rule click: fill the input, notify
+      // queryChanged, then run the exact test on the entry's
+      // domain/IP.
+      const value = entry.testValue || providerEntryTestValue(entry.entry);
+      handlers.providerEntrySelected?.({
+        provider: entry.provider, entry: entry.entry, testValue: value
+      });
+      input.value = value;
+      handlers.queryChanged(value);
+      if (value) {
+        handlers.test(value);
+      } else {
+        renderFuzzy();
+        input.focus();
+      }
+      return;
+    }
     const payload = String(entry.rule?.payload || "");
     input.value = payload;
     handlers.queryChanged(payload);
@@ -189,22 +406,48 @@ export function renderTesterWorkspace(view, handlers) {
     }
   };
   const renderFuzzy = () => {
-    fuzzyResults = fuzzySearchRules(view.rules || [], input.value);
+    const ruleResults = fuzzySearchRules(view.rules || [], input.value);
+    const providerFresh = providerResultsProvided &&
+      input.value.trim() !== "" &&
+      input.value === providerResultsQuery;
+    const merged = mergeProviderSearchResults(
+      ruleResults,
+      providerFresh ? providerResults : [],
+      { query: input.value, providerLimit: 50 });
+    const ruleHits = merged.filter((entry) => entry.kind === "rule");
+    const providerHits = merged.filter((entry) => entry.kind === "provider");
+    // Keyboard order follows display order: rule section first,
+    // then the provider-entry section.
+    fuzzyResults = [...ruleHits, ...providerHits];
     if (activeFuzzy >= fuzzyResults.length) activeFuzzy = fuzzyResults.length - 1;
     fuzzyBox.replaceChildren();
     if (!input.value.trim()) return;
     const heading = document.createElement("p");
     heading.className = "rs-muted";
-    heading.textContent = fuzzyResults.length
-      ? `Matching rules (${fuzzyResults.length})`
-      : "No matching rules";
+    heading.textContent = ruleHits.length
+      ? t("tester.matchingRules", { count: ruleHits.length })
+      : providerFresh && !providerHits.length
+        ? t("tester.noMatchingRulesOrEntries")
+        : t("tester.noMatchingRules");
     fuzzyBox.appendChild(heading);
+    if (providerFresh && providerSearchError) {
+      const error = document.createElement("p");
+      error.className = "rs-muted";
+      error.setAttribute("data-provider-search-error", "");
+      error.textContent = t("tester.providerSearchFailed", {
+        message: providerSearchError
+      });
+      fuzzyBox.appendChild(error);
+    }
     const list = document.createElement("div");
     list.className = "rs-fuzzy-list";
-    fuzzyResults.forEach((entry, position) => {
+    ruleHits.forEach((entry, position) => {
       const row = document.createElement("button");
       row.type = "button";
       row.className = "rs-fuzzy-row" + (position === activeFuzzy ? " is-active" : "");
+      row.setAttribute("data-action", "select-rule");
+      row.setAttribute("data-index", String(entry.index ?? ""));
+      row.setAttribute("data-payload", String(entry.rule?.payload || ""));
       const label = document.createElement("strong");
       label.textContent = `#${entry.index}`;
       const code = document.createElement("code");
@@ -212,16 +455,54 @@ export function renderTesterWorkspace(view, handlers) {
       const target = document.createElement("span");
       target.textContent =
         (entry.rule?.target || "") +
-        (entry.rule?.enabled === false ? " · disabled" : "");
+        (entry.rule?.enabled === false ? ` · ${t("tester.disabled")}` : "");
       row.append(label, code, target);
       row.addEventListener("click", () => chooseFuzzy(entry));
       list.appendChild(row);
     });
     fuzzyBox.appendChild(list);
+
+    if (providerHits.length) {
+      const section = document.createElement("div");
+      section.className = "rs-provider-entry-results";
+      section.setAttribute("data-provider-entry-results", "");
+      const providerHeading = document.createElement("p");
+      providerHeading.className = "rs-muted";
+      providerHeading.textContent =
+        t("tester.providerEntries", { count: providerHits.length });
+      section.appendChild(providerHeading);
+      const providerList = document.createElement("div");
+      providerList.className = "rs-fuzzy-list rs-provider-entry-list";
+      providerHits.forEach((entry, offset) => {
+        const position = ruleHits.length + offset;
+        const row = document.createElement("button");
+        row.type = "button";
+        row.className = "rs-fuzzy-row rs-provider-entry-row" +
+          (position === activeFuzzy ? " is-active" : "");
+        row.setAttribute("data-action", "select-provider-entry");
+        row.setAttribute("data-provider", entry.provider || "");
+        row.setAttribute("data-entry", entry.entry || "");
+        row.setAttribute("data-test-value", entry.testValue || "");
+        const label = document.createElement("strong");
+        label.className = "rs-provider-entry-provider";
+        label.textContent = entry.provider || t("tester.providerFallback");
+        const code = document.createElement("code");
+        code.className = "rs-provider-entry-text";
+        code.textContent = entry.entry;
+        const target = document.createElement("span");
+        target.textContent = t("tester.providerEntry");
+        row.append(label, code, target);
+        row.addEventListener("click", () => chooseFuzzy(entry));
+        providerList.appendChild(row);
+      });
+      section.appendChild(providerList);
+      fuzzyBox.appendChild(section);
+    }
   };
   input.addEventListener("input", () => {
     activeFuzzy = -1;
     handlers.queryChanged(input.value);
+    handlers.searchProviderEntries?.(input.value);
     renderFuzzy();
   });
   input.addEventListener("keydown", (event) => {
@@ -282,9 +563,11 @@ function renderResult(result) {
       const detail = document.createElement("p");
       detail.className = "rs-muted";
       detail.textContent =
-        `Provider: ${result.matched.provider}` +
+        t("tester.providerDetail", { provider: result.matched.provider }) +
         (result.matched.providerEntry
-          ? ` · matched entry: ${result.matched.providerEntry}`
+          ? t("tester.matchedEntrySuffix", {
+              entry: result.matched.providerEntry
+            })
           : "");
       box.appendChild(detail);
     }
@@ -294,8 +577,7 @@ function renderResult(result) {
     const warning = document.createElement("p");
     warning.className = "rs-alert rs-alert-warning";
     warning.textContent =
-      `${result.unknownCount} earlier rule(s) could not be evaluated locally ` +
-      "and might match first in the core:";
+      t("tester.unknownWarning", { count: result.unknownCount });
     box.appendChild(warning);
     result.unknowns.forEach((entry) => {
       const row = document.createElement("div");
@@ -315,9 +597,15 @@ function renderResult(result) {
   const meta = document.createElement("p");
   meta.className = "rs-muted";
   meta.textContent =
-    `${result.host}${result.port ? `:${result.port}` : ""} (${result.kind}) · ` +
-    `${result.evaluated}/${result.totalRules} rules evaluated` +
-    (result.disabledSkipped ? ` · ${result.disabledSkipped} disabled skipped` : "");
+    t("tester.meta", {
+      host: `${result.host}${result.port ? `:${result.port}` : ""}`,
+      kind: result.kind,
+      evaluated: result.evaluated,
+      total: result.totalRules
+    }) +
+    (result.disabledSkipped
+      ? t("tester.disabledSkippedSuffix", { count: result.disabledSkipped })
+      : "");
   box.appendChild(meta);
   return box;
 }

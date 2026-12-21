@@ -1,5 +1,6 @@
-import { request } from "./api.js?v=0.1.1-r23";
-import { createInitialState, draftNeedsSave, duplicateProviderName, hasUnsavedWork, isDraftEditAction, reduce } from "./state.js?v=0.1.1-r23";
+import { getLanguage, setLanguage, t } from "./i18n.js?v=0.1.1-r23.1";
+import { request } from "./api.js?v=0.1.1-r23.1";
+import { createInitialState, draftNeedsSave, duplicateProviderName, hasUnsavedWork, isDraftEditAction, reduce } from "./state.js?v=0.1.1-r23.1";
 import {
   MAX_IMPORT_BYTES,
   batchDeleteConfirmMessage,
@@ -11,7 +12,7 @@ import {
   ruleSignature,
   ruleTypeOptions,
   targetOptions
-} from "./rules.js?v=0.1.1-r23";
+} from "./rules.js?v=0.1.1-r23.1";
 import {
   buildRuleListPath,
   findRuleListConflict,
@@ -21,8 +22,8 @@ import {
   providerFormatOptions,
   providerTypeOptions,
   renderProvidersWorkspace
-} from "./providers.js?v=0.1.1-r23";
-import { renderFiltersWorkspace } from "./filters.js?v=0.1.1-r23";
+} from "./providers.js?v=0.1.1-r23.1";
+import { renderFiltersWorkspace } from "./filters.js?v=0.1.1-r23.1";
 import {
   createLibraryProvider,
   defaultLibraryDownloadProxy,
@@ -32,7 +33,7 @@ import {
   libraryVariants,
   renderLibraryWorkspace,
   suggestLibraryTarget
-} from "./library.js?v=0.1.1-r23";
+} from "./library.js?v=0.1.1-r23.1";
 import {
   applyRequestBody,
   canApply,
@@ -46,11 +47,11 @@ import {
   renderApplyReview,
   reviewState,
   syncReviewWithDraft
-} from "./review.js?v=0.1.1-r23";
-import { WORKSPACE_TABS, nextTabIndex, shouldLoadLibrary } from "./tabs.js?v=0.1.1-r23";
-import { renderAboutWorkspace, shouldAutoCheckUpdate, updateBadgeVisible } from "./about.js?v=0.1.1-r23";
-import { normalizeTestResult, renderTesterWorkspace } from "./tester.js?v=0.1.1-r23";
-import { backupDiffSummary, formatBackupTime, renderBackupsWorkspace } from "./backups.js?v=0.1.1-r23";
+} from "./review.js?v=0.1.1-r23.1";
+import { WORKSPACE_TABS, nextTabIndex, shouldLoadLibrary, tabLabel } from "./tabs.js?v=0.1.1-r23.1";
+import { renderAboutWorkspace, shouldAutoCheckUpdate, updateBadgeVisible } from "./about.js?v=0.1.1-r23.1";
+import { normalizeTestResult, renderTesterWorkspace } from "./tester.js?v=0.1.1-r23.1";
+import { backupDiffSummary, formatBackupTime, renderBackupsWorkspace } from "./backups.js?v=0.1.1-r23.1";
 
 const root = document.getElementById("rules-studio");
 const content = document.getElementById("rs-content");
@@ -80,32 +81,34 @@ function renderHeaderMeta() {
   if (statsBox) {
     // Plain muted text, deliberately not pill/button-like: these are
     // read-only counts, the header buttons are the only controls.
-    statsBox.textContent =
-      `${state.draft.rules.length} Rules · ${state.draft.providers.length} Providers · ` +
-      `${state.draft.fake_ip_filters.length} Fake-IP`;
+    statsBox.textContent = t("header.stats", {
+      rules: state.draft.rules.length,
+      providers: state.draft.providers.length,
+      filters: state.draft.fake_ip_filters.length
+    });
   }
   if (draftStatus && draftLabel) {
     const [key, label] = state.loading
-      ? ["loading", "Loading"]
+      ? ["loading", t("header.loading")]
       : loadFailed
-        ? ["unsaved", "Reload needed"]
+        ? ["unsaved", t("header.reloadNeeded")]
         : state.applying
-          ? ["applying", "Applying…"]
+          ? ["applying", t("header.applying")]
           : importingDraft
-            ? ["applying", "Importing…"]
+            ? ["applying", t("header.importing")]
             : saving
-              ? ["saving", "Saving…"]
+              ? ["saving", t("header.saving")]
               : state.dirty
-                ? ["unsaved", "Unsaved changes"]
+                ? ["unsaved", t("header.unsaved")]
                 : state.revision
-                  ? ["saved", "Draft saved"]
-                  : ["live", "Live config"];
+                  ? ["saved", t("header.draftSaved")]
+                  : ["live", t("header.liveConfig")];
     draftStatus.dataset.state = key;
     draftLabel.textContent = label;
   }
   if (applyButton) {
     applyButton.disabled = editLocked() || state.loading;
-    applyButton.textContent = state.applying ? "Applying…" : "Apply changes";
+    applyButton.textContent = state.applying ? t("header.applying") : t("header.applyChanges");
     // Highlight while the draft differs from live (unsaved edits, or a
     // saved draft waiting to be applied).
     applyButton.classList.toggle(
@@ -113,7 +116,16 @@ function renderHeaderMeta() {
       Boolean((state.dirty || state.revision) && !state.applying && !state.loading)
     );
   }
-  if (discardButton) discardButton.disabled = editLocked() || state.loading;
+  if (discardButton) {
+    discardButton.disabled = editLocked() || state.loading;
+    discardButton.textContent = t("header.discardDraft");
+  }
+  if (languageButton) {
+    // The toggle names the language it switches to.
+    languageButton.textContent = getLanguage() === "zh-cn" ? "EN" : "中文";
+    languageButton.setAttribute("aria-label", t("header.languageToggle"));
+    languageButton.title = t("header.languageToggle");
+  }
 }
 const apiBase = root?.dataset.api || "";
 const token = root?.dataset.token || "";
@@ -153,9 +165,16 @@ let dialogSeq = 0;
 // True while a draft import is in flight: autosave must not write
 // the pre-import local draft over the imported one.
 let importingDraft = false;
-let testerView = { query: "", testing: false, result: null, error: null };
+let testerView = {
+  query: "", testing: false, result: null, error: null,
+  providerResults: [], providerResultsQuery: "", providerSearchError: null
+};
+let providerSearchTimer = null;
+let providerSearchSeq = 0;
+const refreshingProviders = new Set();
 let applyButton = null;
 let discardButton = null;
+let languageButton = null;
 let saving = false;
 let autosaveTimer = null;
 let applyModal = null;
@@ -175,10 +194,8 @@ function dispatch(action) {
       notice: {
         level: "warning",
         message: loadFailed
-          ? "Editing is locked because the workspace failed to load " +
-            "and may not match the live configuration. Reload the page."
-          : "Editing is locked while the current operation finishes; " +
-            "that change was not applied."
+          ? t("notice.editLockedLoad")
+          : t("notice.editLockedBusy")
       }
     });
     render();
@@ -229,14 +246,12 @@ function scheduleAutosave() {
     if (editLocked() || state.loading || !state.dirty) return;
     saveDraft().catch((error) => {
       // Duplicate-provider rejection already dispatched its notice.
-      if (/already exists/.test(error?.message || "")) return;
+      if (error?.code === "duplicate_provider_name") return;
       dispatch({
         type: "notice",
         notice: {
           level: "error",
-          message: `Autosave failed: ${describeError(error)} ` +
-            "Your edits are still unsaved; autosave retries on the " +
-            "next edit, and Apply saves first."
+          message: t("notice.autosaveFailed", { message: describeError(error) })
         }
       });
     });
@@ -261,9 +276,16 @@ function render() {
   // and caret so typing in it survives the re-render it triggers.
   const searchWasFocused = document.activeElement?.id === "rs-rule-search";
   const searchCaret = searchWasFocused ? document.activeElement.selectionStart : null;
+  // Provider-search results re-render the tester while the user is
+  // typing in it; keep focus and caret like the rules search box.
+  const testInputWasFocused =
+    document.activeElement?.hasAttribute?.("data-test-input") || false;
+  const testCaret = testInputWasFocused
+    ? document.activeElement.selectionStart
+    : null;
   content.replaceChildren();
   if (status) {
-    status.textContent = state.loading ? "Loading rule workspace…" : "";
+    status.textContent = state.loading ? t("status.loadingWorkspace") : "";
     status.hidden = !state.loading;
   }
   renderHeaderMeta();
@@ -283,7 +305,7 @@ function render() {
     const skeleton = document.createElement("div");
     skeleton.className = "rs-loading";
     skeleton.setAttribute("role", "status");
-    skeleton.setAttribute("aria-label", "Loading rule workspace");
+    skeleton.setAttribute("aria-label", t("status.loadingWorkspace"));
     skeleton.innerHTML = '<span></span><span></span><span></span><span></span>';
     content.appendChild(skeleton);
     return;
@@ -292,7 +314,8 @@ function render() {
   const tabs = document.createElement("nav");
   tabs.className = "rs-tabs";
   tabs.setAttribute("role", "tablist");
-  WORKSPACE_TABS.forEach(([id, label]) => {
+  WORKSPACE_TABS.forEach(([id]) => {
+    const label = tabLabel(id);
     const button = document.createElement("button");
     button.type = "button";
     button.dataset.tab = id;
@@ -306,7 +329,7 @@ function render() {
       badge.className = "rs-tab-badge";
       badge.setAttribute("aria-hidden", "true");
       button.appendChild(badge);
-      button.setAttribute("aria-label", `${label}, update available`);
+      button.setAttribute("aria-label", t("tabs.updateAvailable", { label }));
     }
     const active = state.activeTab === id;
     button.setAttribute("aria-selected", active ? "true" : "false");
@@ -333,16 +356,26 @@ function render() {
         loadedRuleSignatures,
         selectMode,
         selectedRuleIds,
-        bulkTarget
+        bulkTarget,
+        editLocked: editLocked()
       },
       ruleHandlers()
     ));
   } else if (state.activeTab === "test") {
-    content.appendChild(renderTesterWorkspace({ ...testerView, rules: state.draft.rules }, testerHandlers()));
+    content.appendChild(renderTesterWorkspace(
+      { ...testerView, rules: state.draft.rules },
+      testerHandlers(),
+      {
+        providerResults: testerView.providerResults,
+        providerResultsQuery: testerView.providerResultsQuery,
+        providerSearchError: testerView.providerSearchError
+      }
+    ));
   } else if (state.activeTab === "providers") {
     content.appendChild(renderProvidersWorkspace(
       { ...state, providerHealth: providerHealthView.rows },
-      providerHandlers()
+      providerHandlers(),
+      { refreshingProviders }
     ));
   } else if (state.activeTab === "library") {
     content.appendChild(renderLibraryWorkspace(state, libraryHandlers(), libraryView));
@@ -355,7 +388,7 @@ function render() {
   } else {
     const placeholder = document.createElement("p");
     placeholder.className = "rs-muted";
-    placeholder.textContent = "Unknown workspace.";
+    placeholder.textContent = t("notice.unknownWorkspace");
     content.appendChild(placeholder);
   }
   if (editLocked()) {
@@ -373,6 +406,15 @@ function render() {
       search.focus();
       if (searchCaret !== null) {
         try { search.setSelectionRange(searchCaret, searchCaret); } catch { /* search inputs may reject */ }
+      }
+    }
+  }
+  if (testInputWasFocused) {
+    const testInput = content.querySelector("[data-test-input]");
+    if (testInput && !testInput.disabled) {
+      testInput.focus();
+      if (testCaret !== null) {
+        try { testInput.setSelectionRange(testCaret, testCaret); } catch { /* ignore */ }
       }
     }
   }
@@ -444,16 +486,107 @@ async function loadRuleStats() {
   if (state.activeTab === "rules") render();
 }
 
+let providerHealthSeq = 0;
 async function loadProviderHealth() {
   if (providerHealthView.phase === "loading") return;
+  const seq = ++providerHealthSeq;
   providerHealthView = { ...providerHealthView, phase: "loading" };
   try {
     const response = await request("provider-health", {}, { base: apiBase, token, cache: "no-store" });
+    if (seq !== providerHealthSeq) return;
     providerHealthView = { phase: "ready", rows: response.data?.providers || [] };
   } catch {
+    if (seq !== providerHealthSeq) return;
     providerHealthView = { phase: "unavailable", rows: [] };
   }
   if (state.activeTab === "providers") render();
+}
+
+// Refresh one provider in the core (button rendered by providers.js
+// as [data-action="refresh-provider"][data-name]). One in-flight
+// refresh per provider; the notice reports the outcome and the
+// health rows reload so updated counts/timestamps show.
+async function refreshProvider(name, button) {
+  if (!name) {
+    dispatch({
+      type: "notice",
+      notice: { level: "error", message: t("provider.refreshMissingName") }
+    });
+    return;
+  }
+  if (refreshingProviders.has(name)) return;
+  if (editLocked()) {
+    dispatch({
+      type: "notice",
+      notice: { level: "warning", message: t("notice.editLockedBusy") }
+    });
+    return;
+  }
+  refreshingProviders.add(name);
+  const buttonHadFocus = Boolean(button) &&
+    document.activeElement === button;
+  if (button) {
+    // Immediate spinner; re-renders during the refresh rebuild the
+    // button in the same state from refreshingProviders (passed to
+    // renderProvidersWorkspace), so it never flips back enabled.
+    button.disabled = true;
+    button.setAttribute("aria-busy", "true");
+    button.setAttribute("data-refreshing", "true");
+    button.classList.add("is-refreshing");
+    button.innerHTML =
+      '<span class="rs-spinner" aria-hidden="true"></span>' +
+      t("provider.refreshing");
+  }
+  try {
+    const response = await request(
+      "provider-refresh", { name }, { base: apiBase, token }
+    );
+    dispatch({
+      type: "notice",
+      notice: {
+        level: "success",
+        message: response.data?.message || t("provider.refreshSuccess", { name })
+      }
+    });
+  } catch (error) {
+    dispatch({
+      type: "notice",
+      notice: {
+        level: "error",
+        message: t("provider.refreshError", {
+          name, message: describeError(error)
+        })
+      }
+    });
+  }
+  // Reload health either way: a failed refresh may still have
+  // changed the provider's error state in the core. A health load
+  // already in flight may predate the refresh, so invalidate it
+  // (sequence bump) and fetch fresh. The provider stays marked
+  // busy until the reload settles, so a second click cannot queue
+  // a duplicate refresh behind the notice re-render.
+  if (providerHealthView.phase === "loading") {
+    providerHealthView = { ...providerHealthView, phase: "idle" };
+    providerHealthSeq += 1;
+  }
+  await loadProviderHealth();
+  refreshingProviders.delete(name);
+  if (button?.isConnected) {
+    button.disabled = false;
+    button.removeAttribute("aria-busy");
+    button.removeAttribute("data-refreshing");
+    button.classList.remove("is-refreshing");
+    button.textContent = t("provider.refresh");
+  } else if (state.activeTab === "providers") {
+    // The notice/health re-renders replaced the button while the
+    // name was still marked refreshing; render once more so the
+    // rebuilt button leaves the disabled spinner state.
+    render();
+    if (buttonHadFocus) {
+      [...content.querySelectorAll('[data-action="refresh-provider"]')]
+        .find((candidate) => candidate.dataset.name === name)?.focus();
+    }
+  }
 }
 
 async function loadBackups({ keepResult = false } = {}) {
@@ -642,6 +775,9 @@ async function restoreBackup(backup) {
 }
 
 function providerHandlers() {
+  // No refreshProvider handler here on purpose: refresh clicks are
+  // handled once by the delegated listener in handleContentClick.
+  // Passing both would refresh twice per click.
   return {
     addList: () => openRuleListDialog(),
     addProvider: () => openProviderDialog(),
@@ -653,26 +789,99 @@ function providerHandlers() {
 
 function testerHandlers() {
   return {
-    queryChanged: (query) => { testerView = { ...testerView, query }; },
-    test: async (query) => {
-      if (testerView.testing || editLocked()) return;
-      testerView = { query, testing: true, result: null, error: null };
-      render();
-      try {
-        // Test the saved draft (unsaved edits saved first, like
-        // validate); with no draft the backend tests the live file.
-        await saveDraft();
-        const response = await request("test-rule", { input: query }, { base: apiBase, token });
-        testerView = {
-          query, testing: false,
-          result: normalizeTestResult(response.data), error: null
-        };
-      } catch (error) {
-        testerView = { query, testing: false, result: null, error: describeError(error) };
-      }
-      render();
-    }
+    queryChanged: (query) => {
+      testerView = { ...testerView, query };
+      scheduleProviderSearch(query);
+    },
+    test: (query) => runTesterTest(query)
   };
+}
+
+async function runTesterTest(query) {
+  if (testerView.testing || editLocked()) return;
+  testerView = { ...testerView, query, testing: true, result: null, error: null };
+  render();
+  try {
+    // Test the saved draft (unsaved edits saved first, like
+    // validate); with no draft the backend tests the live file.
+    await saveDraft();
+    const response = await request("test-rule", { input: query }, { base: apiBase, token });
+    testerView = {
+      ...testerView, query, testing: false,
+      result: normalizeTestResult(response.data), error: null
+    };
+  } catch (error) {
+    testerView = {
+      ...testerView, query, testing: false,
+      result: null, error: describeError(error)
+    };
+  }
+  render();
+}
+
+// Fuzzy search inside provider contents, debounced per keystroke.
+// Results land in testerView and are handed to
+// renderTesterWorkspace (view fields + options argument); a stale
+// response for an older query never overwrites newer results.
+// Failures stay local to the tester (no global notice per keystroke).
+function scheduleProviderSearch(query) {
+  clearTimeout(providerSearchTimer);
+  const trimmed = String(query || "").trim();
+  if (!trimmed) {
+    providerSearchSeq += 1;
+    if (testerView.providerResults.length || testerView.providerSearchError) {
+      testerView = {
+        ...testerView,
+        providerResults: [], providerResultsQuery: "",
+        providerSearchError: null
+      };
+      if (state.activeTab === "test") render();
+    }
+    return;
+  }
+  providerSearchTimer = setTimeout(async () => {
+    const seq = ++providerSearchSeq;
+    try {
+      const response = await request(
+        "provider-search", { query: trimmed }, { base: apiBase, token }
+      );
+      if (seq !== providerSearchSeq) return;
+      const data = response.data;
+      const results = Array.isArray(data)
+        ? data
+        : data?.results || data?.entries || data?.providers || [];
+      testerView = {
+        ...testerView,
+        providerResults: Array.isArray(results) ? results : [],
+        providerResultsQuery: trimmed,
+        providerSearchError: null
+      };
+    } catch (error) {
+      if (seq !== providerSearchSeq) return;
+      testerView = {
+        ...testerView,
+        providerResults: [],
+        providerResultsQuery: trimmed,
+        providerSearchError: describeError(error)
+      };
+    }
+    if (state.activeTab === "test") render();
+  }, 250);
+}
+
+// Delegated clicks for the provider refresh buttons rendered by
+// providers.js -- the single refresh path (providerHandlers passes
+// no refreshProvider callback, so a click cannot fire twice).
+// Tester provider-entry rows are NOT delegated here: tester.js
+// handles those clicks itself (queryChanged + exact test, same as
+// a rule row), and a second delegated test would double-run it.
+function handleContentClick(event) {
+  const refreshButton = event.target.closest?.(
+    '[data-action="refresh-provider"]'
+  );
+  if (!refreshButton || !content.contains(refreshButton)) return;
+  const name = refreshButton.dataset.name || "";
+  refreshProvider(name, refreshButton);
 }
 
 // Shared by the Check button and the once-per-session auto-check
@@ -691,6 +900,8 @@ async function runCheckUpdate({ auto = false } = {}) {
   render();
   try {
     const response = await request("check-update", {}, { base: apiBase, token });
+    // Stored intact: about.js renders update.notes (release notes)
+    // from this object, so no field may be stripped here.
     const update = response.data;
     aboutView = {
       ...aboutView,
@@ -1534,7 +1745,7 @@ function ruleHandlers() {
       if (operation.kind === "set-target" && !operation.target) {
         dispatch({
           type: "notice",
-          notice: { level: "warning", message: "Choose a target policy group first." }
+          notice: { level: "warning", message: t("notice.chooseBulkTarget") }
         });
         return;
       }
@@ -1763,20 +1974,28 @@ function openRuleDialog(rule = null) {
     <form method="dialog" class="rs-dialog-form">
       <header class="rs-dialog-header">
         <h3></h3>
-        <p class="rs-muted">Rules are evaluated from top to bottom.</p>
+        <p class="rs-muted" data-rule-dialog-note></p>
       </header>
       <div class="rs-dialog-body">
-        <label>Type <select name="type" required></select></label>
-        <label>Payload <input name="payload" required></label>
-        <label>Target <select name="target"></select></label>
+        <label><span data-label="type"></span> <select name="type" required></select></label>
+        <label><span data-label="payload"></span> <input name="payload" required></label>
+        <label><span data-label="target"></span> <select name="target"></select></label>
       </div>
       <footer class="rs-dialog-actions">
-        <button type="button" data-dialog-cancel class="cbi-button">Cancel</button>
-        <button value="save" class="cbi-button cbi-button-apply">Save</button>
+        <button type="button" data-dialog-cancel class="cbi-button"></button>
+        <button value="save" class="cbi-button cbi-button-apply"></button>
       </footer>
     </form>
   `;
-  dialog.querySelector("h3").textContent = rule ? "Edit rule" : "Add rule";
+  dialog.querySelector("h3").textContent =
+    rule ? t("dialog.rule.edit") : t("dialog.rule.add");
+  dialog.querySelector("[data-rule-dialog-note]").textContent =
+    t("dialog.rule.evaluated");
+  dialog.querySelector('[data-label="type"]').textContent = t("dialog.rule.type");
+  dialog.querySelector('[data-label="payload"]').textContent = t("dialog.rule.payload");
+  dialog.querySelector('[data-label="target"]').textContent = t("dialog.rule.target");
+  dialog.querySelector("[data-dialog-cancel]").textContent = t("common.cancel");
+  dialog.querySelector('[value="save"]').textContent = t("common.save");
   const type = dialog.querySelector('[name="type"]');
   const currentType = rule === null ? "DOMAIN-SUFFIX" : rule.type ?? "";
   ruleTypeOptions(currentType).forEach((optionModel) => {
@@ -1911,14 +2130,14 @@ function saveDraft() {
   }
   const duplicate = duplicateProviderName(state.draft.providers);
   if (duplicate) {
-    const message =
-      `A provider named "${duplicate}" already exists; ` +
-      "provider names must be unique. Rename or delete one before saving.";
+    const message = t("notice.duplicateProviderSave", { name: duplicate });
     dispatch({
       type: "notice",
       notice: { level: "error", code: "duplicate_provider_name", message }
     });
-    return Promise.reject(new Error(message));
+    const error = new Error(message);
+    error.code = "duplicate_provider_name";
+    return Promise.reject(error);
   }
   if (savePromise) return savePromise;
   if (!draftNeedsSave(state)) return Promise.resolve(null);
@@ -2307,9 +2526,9 @@ async function perceiveApplyState() {
 async function discardDraft() {
   if (state.loading) return;
   if (editLocked()) {
-    throw new Error("Discarding is locked while the current operation finishes");
+    throw new Error(t("notice.discardLocked"));
   }
-  if (!window.confirm("Discard the saved draft and reload the live configuration?")) return;
+  if (!window.confirm(t("notice.discardConfirm"))) return;
   clearTimeout(autosaveTimer);
   autosaveTimer = null;
   // An autosave already in flight may still land and bump the
@@ -2321,7 +2540,7 @@ async function discardDraft() {
     try { await savePromise; } catch { /* discard proceeds below */ }
   }
   if (editLocked()) {
-    throw new Error("Discarding is locked while the current operation finishes");
+    throw new Error(t("notice.discardLocked"));
   }
   await request("discard-draft", { revision: state.revision }, { base: apiBase, token });
   review = reviewState();
@@ -2350,18 +2569,35 @@ if (root && content) {
     event.preventDefault();
     event.returnValue = "";
   });
+  // Reflect the resolved language on <html> for assistive tech;
+  // detection already ran (storage > html lang > navigator).
+  document.documentElement.lang = getLanguage();
+  content.addEventListener("click", handleContentClick);
   const headerActions = root.querySelector("#rs-header-actions") || root.querySelector(".rs-header");
+  languageButton = document.createElement("button");
+  languageButton.type = "button";
+  languageButton.className = "cbi-button rs-btn rs-btn-ghost rs-language-toggle";
+  languageButton.dataset.action = "toggle-language";
+  languageButton.textContent = getLanguage() === "zh-cn" ? "EN" : "中文";
+  languageButton.setAttribute("aria-label", t("header.languageToggle"));
+  languageButton.title = t("header.languageToggle");
+  languageButton.addEventListener("click", () => {
+    setLanguage(getLanguage() === "zh-cn" ? "en" : "zh-cn");
+    document.documentElement.lang = getLanguage();
+    render();
+  });
+  headerActions?.appendChild(languageButton);
   discardButton = document.createElement("button");
   discardButton.type = "button";
   discardButton.className = "cbi-button rs-btn rs-btn-ghost";
-  discardButton.textContent = "Discard draft";
+  discardButton.textContent = t("header.discardDraft");
   discardButton.disabled = true;
   discardButton.addEventListener("click", () => discardDraft().catch(reportError));
   headerActions?.appendChild(discardButton);
   applyButton = document.createElement("button");
   applyButton.type = "button";
   applyButton.className = "cbi-button cbi-button-apply rs-btn rs-btn-primary";
-  applyButton.textContent = "Apply changes";
+  applyButton.textContent = t("header.applyChanges");
   applyButton.disabled = true;
   applyButton.addEventListener("click", () => openApplyDialog());
   headerActions?.appendChild(applyButton);

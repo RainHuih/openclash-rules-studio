@@ -330,6 +330,87 @@ class RuleTesterTest < Minitest::Test
     end
   end
 
+  # GEOIP/IP-ASN with no-resolve can never match a domain query
+  # (the core must not resolve it for the lookup): definite no,
+  # not unknown. Without no-resolve they stay unknown, and an IP
+  # input stays unknown either way (database still needed).
+  # GEOSITE is domain-type, so no-resolve changes nothing for it:
+  # always unknown (needs the GeoSite database).
+  def test_geo_rules_no_resolve_domain_is_definite_no
+    %w[GEOIP,CN IP-ASN,13335].each do |rule|
+      text = "rules:\n    - #{rule},Proxy,no-resolve\n    - MATCH,Fallback\n"
+      result = tester(text).test("www.example.com")
+      assert_equal "Fallback", result["matched"]["target"], rule
+      assert_equal [], result["preceding_unknowns"], rule
+
+      text = "rules:\n    - #{rule},Proxy\n    - MATCH,Fallback\n"
+      result = tester(text).test("www.example.com")
+      assert_equal "Fallback", result["matched"]["target"], rule
+      assert_equal 1, result["preceding_unknown_count"], rule
+
+      text = "rules:\n    - #{rule},Proxy,no-resolve\n    - MATCH,Fallback\n"
+      result = tester(text).test("192.0.2.1")
+      assert_equal 1, result["preceding_unknown_count"], rule
+    end
+  end
+
+  def test_geosite_no_resolve_stays_unknown
+    ["GEOSITE,category,Proxy,no-resolve", "GEOSITE,category,Proxy"].each do |rule|
+      text = "rules:\n    - #{rule}\n    - MATCH,Fallback\n"
+      %w[www.example.com 192.0.2.1].each do |input|
+        result = tester(text).test(input)
+        assert_equal "Fallback", result["matched"]["target"], "#{rule} #{input}"
+        assert_equal ["needs GeoSite database"],
+                     result["preceding_unknowns"].map { |u| u["reason"] },
+                     "#{rule} #{input}"
+      end
+    end
+  end
+
+  # Audit of the neighbouring types: IP-CIDR/IP-CIDR6 already
+  # follow the same contract; SRC-* stay unknown under
+  # no-resolve + domain because the source side is unknown
+  # regardless of resolution.
+  def test_ip_and_src_rules_no_resolve_audit
+    %w[IP-CIDR,192.0.2.0/24 IP-CIDR6,2001:db8::/32].each do |rule|
+      text = "rules:\n    - #{rule},Proxy,no-resolve\n    - MATCH,Fallback\n"
+      result = tester(text).test("www.example.com")
+      assert_equal [], result["preceding_unknowns"], rule
+
+      text = "rules:\n    - #{rule},Proxy\n    - MATCH,Fallback\n"
+      result = tester(text).test("www.example.com")
+      assert_includes result["preceding_unknowns"].map { |u| u["reason"] },
+                      "needs DNS resolution", rule
+    end
+
+    %w[SRC-IP-CIDR,192.0.2.0/24 SRC-IP-ASN,13335 SRC-PORT,1234].each do |rule|
+      text = "rules:\n    - #{rule},Proxy,no-resolve\n    - MATCH,Fallback\n"
+      result = tester(text).test("www.example.com")
+      assert_equal "Fallback", result["matched"]["target"], rule
+      assert_equal 1, result["preceding_unknown_count"], rule
+    end
+  end
+
+  def test_no_resolve_option_is_case_insensitive
+    text = "rules:\n    - GEOIP,CN,Proxy,No-Resolve\n    - MATCH,Fallback\n"
+    result = tester(text).test("www.example.com")
+    assert_equal [], result["preceding_unknowns"]
+  end
+
+  # The same contract applies inside a classical provider:
+  # GEOIP,no-resolve is a definite no for a domain, while
+  # GEOSITE,no-resolve stays unknown (domain-type rule).
+  def test_geo_no_resolve_inside_classical_provider
+    with_provider_files("ads.list" => "GEOIP,CN,no-resolve\nGEOSITE,category,no-resolve\n") do |root|
+      providers = [{"name" => "ads", "type" => "http", "behavior" => "classical",
+                    "format" => "text", "path" => "./rule_provider/ads.list"}]
+      result = ruleset_tester(providers, root).test("www.example.com")
+      assert_equal "Fallback", result["matched"]["target"]
+      reasons = result["preceding_unknowns"].map { |u| u["reason"] }
+      assert_equal ["needs GeoSite database"], reasons
+    end
+  end
+
   def test_ruleset_inline_provider_and_symlink_escape
     providers = [{"name" => "ads", "type" => "inline", "behavior" => "domain",
                   "payload" => ["+.inline.example.com"]}]

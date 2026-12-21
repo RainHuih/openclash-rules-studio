@@ -1,3 +1,5 @@
+import { t, tn } from "./i18n.js?v=0.1.1-r23.1";
+
 export const RULE_COLUMNS = Object.freeze(["#", "On", "Type", "Match", "Target", "Actions"]);
 export const RULE_TYPES = Object.freeze([
   "DOMAIN",
@@ -22,11 +24,11 @@ export function ruleTypeOptions(currentType) {
   }));
 
   if (currentType === "") {
-    options.unshift({ value: "", label: "Choose a rule type…", selected: true, disabled: true });
+    options.unshift({ value: "", label: t("rules.chooseType"), selected: true, disabled: true });
   } else if (!RULE_TYPES.includes(currentType)) {
     options.push({
       value: currentType,
-      label: `${currentType} (unsupported)`,
+      label: t("rules.unsupportedType", { type: currentType }),
       selected: true,
       disabled: false
     });
@@ -53,7 +55,7 @@ export function targetOptions(groups, selected, placeholder = "") {
   // An explicitly empty current target (existing rule with no target) gets
   // a placeholder too, distinct from "no selection" (undefined) for new
   // rules/dialogs, which keeps defaulting to the first option.
-  const placeholderLabel = placeholder || (selected === "" ? "Choose a target…" : "");
+  const placeholderLabel = placeholder || (selected === "" ? t("rules.chooseTarget") : "");
   if (placeholderLabel) {
     options.push({
       value: "",
@@ -70,13 +72,17 @@ export function targetOptions(groups, selected, placeholder = "") {
   });
   ["DIRECT", "REJECT"].forEach((name) => push(name, name));
   if (selected && !seen.has(selected)) {
-    push(selected, `${selected} (current)`);
+    push(selected, t("rules.currentTarget", { target: selected }));
   }
   return options;
 }
 
 export function ruleAriaLabel(rule) {
-  return `${rule.type || "Rule"} ${rule.payload || "(empty)"} to ${rule.target || "(no target)"}`;
+  return t("rules.ruleAria", {
+    type: rule.type || t("rules.ruleTypeFallback"),
+    payload: rule.payload || t("rules.rulePayloadEmpty"),
+    target: rule.target || t("rules.ruleTargetEmpty")
+  });
 }
 
 // The LuCI controller caps request bodies at 1 MiB; imports are
@@ -118,21 +124,19 @@ export function exportSizeInfo(envelope, fallbackByteSize) {
 // (rule payload/target/note, provider name/path/payload, filter
 // values) are exported exactly as typed.
 export function exportRedactionNote() {
-  return "Provider URL credentials and secret fields are redacted, " +
-    "but ordinary fields (rule payloads, targets and notes, provider " +
-    "names and paths, filter values) are exported exactly as typed. " +
-    "Check the file before sharing it.";
+  return t("export.redactionNote");
 }
 
 export function exportConfirmMessage(byteSize, envelope = null) {
   const info = exportSizeInfo(envelope, byteSize);
   const sizeKb = Math.ceil(info.byteSize / 1024);
   const oversize = info.exceedsImportLimit
-    ? `\n\nWarning: this export is ${sizeKb} KB, over the ` +
-      `${Math.floor(info.importLimitBytes / 1024)} KB import limit, so it ` +
-      "cannot be re-imported until it is trimmed."
+    ? t("export.oversizeWarning", {
+        sizeKb,
+        limitKb: Math.floor(info.importLimitBytes / 1024)
+      })
     : "";
-  return `Export the draft (${sizeKb} KB)?\n\n${exportRedactionNote()}${oversize}`;
+  return `${t("export.confirm", { sizeKb })}\n\n${exportRedactionNote()}${oversize}`;
 }
 
 export function exportNotice(byteSize, envelope = null) {
@@ -140,41 +144,43 @@ export function exportNotice(byteSize, envelope = null) {
   if (info.exceedsImportLimit) {
     return {
       level: "warning",
-      message: `Draft exported (${Math.ceil(info.byteSize / 1024)} KB), ` +
-        `but it exceeds the ${Math.floor(info.importLimitBytes / 1024)} KB ` +
-        "import limit and cannot be re-imported until trimmed. " +
-        exportRedactionNote()
+      message: t("export.noticeOversize", {
+        sizeKb: Math.ceil(info.byteSize / 1024),
+        limitKb: Math.floor(info.importLimitBytes / 1024),
+        note: exportRedactionNote()
+      })
     };
   }
-  return { level: "success", message: `Draft exported. ${exportRedactionNote()}` };
+  return { level: "success", message: t("export.noticeOk", { note: exportRedactionNote() }) };
 }
 
 export function batchDeleteConfirmMessage(total, hidden) {
-  const base = `Delete ${total} selected rule${total === 1 ? "" : "s"}?`;
-  return hidden > 0
-    ? `${base} ${hidden} of them ${hidden === 1 ? "is" : "are"} hidden ` +
-      "by the current search filter and will be deleted too."
-    : base;
+  const base = tn("batch.deleteConfirm", total);
+  return hidden > 0 ? base + tn("batch.deleteHidden", hidden) : base;
 }
 
 export function batchFeedbackMessage(operation, count, changed) {
-  const noun = `rule${count === 1 ? "" : "s"}`;
   if (!changed) {
+    const key = operation.kind === "set-target"
+      ? "batch.noChangesTarget"
+      : operation.kind === "enable"
+        ? "batch.noChangesEnable"
+        : "batch.noChangesDisable";
     return {
       level: "warning",
-      message: `No changes: the ${count} selected ${noun} already ` +
-        (operation.kind === "set-target"
-          ? `use target ${operation.target}.`
-          : operation.kind === "enable" ? "are enabled." : "are disabled.")
+      message: tn(key, count, { target: operation.target })
     };
   }
-  const verb = {
-    "set-target": `Target set to ${operation.target} for`,
-    enable: "Enabled",
-    disable: "Disabled",
-    delete: "Deleted"
-  }[operation.kind] || "Updated";
-  return { level: "success", message: `${verb} ${count} selected ${noun}.` };
+  const key = {
+    "set-target": "batch.setTargetDone",
+    enable: "batch.enabledDone",
+    disable: "batch.disabledDone",
+    delete: "batch.deletedDone"
+  }[operation.kind] || "batch.updatedDone";
+  return {
+    level: "success",
+    message: tn(key, count, { target: operation.target })
+  };
 }
 
 export function filterRules(rules, query) {
@@ -400,11 +406,9 @@ export function shadowBadgeFor(rule, index, rules, warnings) {
   if (!warning) return null;
   if (warning.shadowed_by_unmanaged) {
     return {
-      text: "\u26a0 Shadowed by unmanaged rule \u2014 never matches",
-      ariaLabel: "Shadowed by unmanaged rule \u2014 never matches",
-      title: warning.message ||
-        "An unmanaged rule ahead of this one already matches, " +
-        "so this rule can never match"
+      text: t("badge.shadowedByUnmanaged"),
+      ariaLabel: t("badge.shadowedByUnmanagedAria"),
+      title: warning.message || t("badge.shadowedByUnmanagedTitle")
     };
   }
   let shadowedBy = warning.shadowed_by;
@@ -416,16 +420,16 @@ export function shadowBadgeFor(rule, index, rules, warnings) {
   }
   if (!Number.isInteger(shadowedBy) || shadowedBy < 0) return null;
   return {
-    text: `\u26a0 Shadowed by #${shadowedBy + 1} \u2014 never matches`,
-    ariaLabel: `Shadowed by rule #${shadowedBy + 1} \u2014 never matches`,
-    title: warning.message || "This rule can never match"
+    text: t("badge.shadowedBy", { index: shadowedBy + 1 }),
+    ariaLabel: t("badge.shadowedByAria", { index: shadowedBy + 1 }),
+    title: warning.message || t("badge.shadowedByTitle")
   };
 }
 
 // Rule stats count connections open right now, not a cumulative
 // hit total; the badge says so in visible text, not only a title.
 export function hitBadgeText(count) {
-  return count === 1 ? "1 current connection" : `${count} current connections`;
+  return tn("badge.currentConnections", count);
 }
 
 // Roving focus inside the Draft menu: arrows wrap, Home/End jump.
@@ -529,23 +533,41 @@ export function renderRulesWorkspace(state, handlers) {
   const selectedIds = new Set(state.selectedRuleIds || []);
   toolbar.innerHTML = `
     <div class="rs-rule-toolbar-title">
-      <h3 id="rs-rules-title">Rules</h3>
-      <p class="rs-muted">${state.draft.rules.length} managed rules</p>
+      <h3 id="rs-rules-title"></h3>
+      <p class="rs-muted"></p>
     </div>
     <div class="rs-actions rs-rule-toolbar-actions">
-      <input id="rs-rule-search" class="rs-rule-search" type="search" placeholder="Search rules" aria-label="Search rules">
-      <button id="rs-select-rules" class="cbi-button" type="button" aria-pressed="${selectMode}">${selectMode ? "Done" : "Select"}</button>
+      <input id="rs-rule-search" class="rs-rule-search" type="search">
+      <button id="rs-select-rules" class="cbi-button" type="button" aria-pressed="${selectMode}"></button>
       <div class="rs-draft-menu-wrap">
-        <button id="rs-draft-menu-button" class="cbi-button" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="rs-draft-menu">Draft<svg class="rs-menu-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
-        <div id="rs-draft-menu" class="rs-draft-menu" role="menu" aria-label="Draft actions" hidden>
-          <button id="rs-export-draft" class="rs-draft-menu-item" type="button" role="menuitem" tabindex="-1" title="Provider URL credentials and secret fields are redacted; ordinary fields are exported as typed">Export draft</button>
-          <button id="rs-import-draft" class="rs-draft-menu-item" type="button" role="menuitem" tabindex="-1">Import draft</button>
+        <button id="rs-draft-menu-button" class="cbi-button" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="rs-draft-menu"><span data-draft-label></span><svg class="rs-menu-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
+        <div id="rs-draft-menu" class="rs-draft-menu" role="menu" hidden>
+          <button id="rs-export-draft" class="rs-draft-menu-item" type="button" role="menuitem" tabindex="-1"></button>
+          <button id="rs-import-draft" class="rs-draft-menu-item" type="button" role="menuitem" tabindex="-1"></button>
         </div>
       </div>
       <input id="rs-import-file" type="file" accept="application/json,.json" hidden>
-      <button id="rs-add-rule" class="cbi-button cbi-button-apply" type="button">Add rule</button>
+      <button id="rs-add-rule" class="cbi-button cbi-button-apply" type="button"></button>
     </div>
   `;
+  // Labels are set via textContent (not interpolated into innerHTML)
+  // so translations can never inject markup.
+  toolbar.querySelector("#rs-rules-title").textContent = t("rules.title");
+  toolbar.querySelector(".rs-rule-toolbar-title .rs-muted").textContent =
+    tn("rules.managedCount", state.draft.rules.length);
+  const searchBox = toolbar.querySelector("#rs-rule-search");
+  searchBox.placeholder = t("rules.search");
+  searchBox.setAttribute("aria-label", t("rules.search"));
+  toolbar.querySelector("#rs-select-rules").textContent =
+    selectMode ? t("common.done") : t("common.select");
+  toolbar.querySelector("[data-draft-label]").textContent = t("rules.draft");
+  toolbar.querySelector("#rs-draft-menu")
+    .setAttribute("aria-label", t("rules.draftActions"));
+  const exportButton = toolbar.querySelector("#rs-export-draft");
+  exportButton.textContent = t("rules.exportDraft");
+  exportButton.title = t("rules.exportTitle");
+  toolbar.querySelector("#rs-import-draft").textContent = t("rules.importDraft");
+  toolbar.querySelector("#rs-add-rule").textContent = t("rules.addRule");
   root.appendChild(toolbar);
   // Query lives in app state, not in this freshly built input: set it
   // back so re-renders keep the typed text (focus is restored by the
@@ -559,7 +581,17 @@ export function renderRulesWorkspace(state, handlers) {
   // One header cell per row grid column (handle, #, On, Type, Match,
   // flexible spacer, Target, Actions) so labels sit exactly above
   // their column content.
-  const headerCells = ["", ...RULE_COLUMNS.slice(0, 4), "", ...RULE_COLUMNS.slice(4)];
+  const columnKeys = {
+    On: "rules.columnOn", Type: "rules.columnType",
+    Match: "rules.columnMatch", Target: "rules.columnTarget",
+    Actions: "rules.columnActions"
+  };
+  const localizeColumn = (label) =>
+    columnKeys[label] ? t(columnKeys[label]) : label;
+  const headerCells = [
+    "", ...RULE_COLUMNS.slice(0, 4).map(localizeColumn), "",
+    ...RULE_COLUMNS.slice(4).map(localizeColumn)
+  ];
   headerCells.forEach((label, i) => {
     const cell = document.createElement("span");
     cell.textContent = label;
@@ -586,15 +618,18 @@ export function renderRulesWorkspace(state, handlers) {
   if (!state.draft.rules.length) {
     const empty = document.createElement("div");
     empty.className = "rs-empty";
-    empty.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"/></svg><p>No rules yet. Add your first rule to get started.</p>';
+    empty.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"/></svg><p></p>';
+    empty.querySelector("p").textContent = t("rules.empty");
     list.appendChild(empty);
   } else if (!visible.size) {
     const empty = document.createElement("div");
     empty.className = "rs-empty";
-    empty.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8"/></svg><p>No rules match your search.</p>';
+    empty.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8"/></svg><p></p>';
+    empty.querySelector("p").textContent = t("rules.noMatch");
     list.appendChild(empty);
   }
   root.appendChild(list);
+  wireRuleDrag(list, state, handlers);
 
   toolbar.querySelector("#rs-add-rule").addEventListener("click", handlers.add);
   toolbar.querySelector("#rs-select-rules").addEventListener("click", () => handlers.toggleSelectMode?.());
@@ -633,14 +668,14 @@ function bulkBar(state, selectedIds, handlers) {
   const count = document.createElement("span");
   count.className = "rs-bulk-count";
   count.setAttribute("aria-live", "polite");
-  count.textContent = `${selectedIds.size} selected` +
-    (hiddenCount ? ` (${hiddenCount} hidden by search)` : "");
+  count.textContent = tn("bulk.selectedCount", selectedIds.size) +
+    (hiddenCount ? ` ${t("bulk.hiddenBySearch", { count: hiddenCount })}` : "");
   const targetSelect = document.createElement("select");
   targetSelect.dataset.bulkTarget = "";
-  targetSelect.setAttribute("aria-label", "Bulk target policy group");
+  targetSelect.setAttribute("aria-label", t("bulk.targetAria"));
   // The chosen bulk target lives in app state so a re-render (rule
   // toggle, autosave) does not reset it back to the placeholder.
-  targetOptions(state.groups, state.bulkTarget || undefined, "Choose target\u2026").forEach((optionModel) => {
+  targetOptions(state.groups, state.bulkTarget || undefined, t("bulk.chooseTarget")).forEach((optionModel) => {
     const option = document.createElement("option");
     option.value = optionModel.value;
     option.textContent = optionModel.label;
@@ -664,15 +699,15 @@ function bulkBar(state, selectedIds, handlers) {
   done.type = "button";
   done.className = "cbi-button";
   done.dataset.bulkDone = "";
-  done.textContent = "Done";
+  done.textContent = t("common.done");
   done.addEventListener("click", () => handlers.toggleSelectMode?.());
   bar.append(
     count,
     targetSelect,
-    button("Set target", () => ({ kind: "set-target", target: targetSelect.value })),
-    button("Enable", () => ({ kind: "enable" })),
-    button("Disable", () => ({ kind: "disable" })),
-    button("Delete", () => ({ kind: "delete" })),
+    button(t("bulk.setTarget"), () => ({ kind: "set-target", target: targetSelect.value })),
+    button(t("common.enable"), () => ({ kind: "enable" })),
+    button(t("common.disable"), () => ({ kind: "disable" })),
+    button(t("common.delete"), () => ({ kind: "delete" })),
     done
   );
   return bar;
@@ -691,14 +726,14 @@ function ruleRow(rule, index, state, hitCounts, selectedIds, handlers) {
     grip.type = "checkbox";
     grip.className = "rs-select-checkbox";
     grip.checked = selectedIds.has(rule.id);
-    grip.setAttribute("aria-label", `Select ${ruleAriaLabel(rule)}`);
+    grip.setAttribute("aria-label", t("rules.selectRule", { rule: ruleAriaLabel(rule) }));
     grip.addEventListener("change", () => handlers.toggleSelected?.(rule.id, "checkbox"));
     if (grip.checked) row.classList.add("is-selected");
   } else {
     grip = document.createElement("span");
     grip.className = "rs-drag-handle";
     grip.setAttribute("aria-hidden", "true");
-    grip.title = "Rule order matters \u2014 use the arrow buttons to reorder";
+    grip.title = t("rules.dragHandleTitle");
     grip.innerHTML = '<svg viewBox="0 0 10 16" fill="currentColor" aria-hidden="true"><circle cx="2.5" cy="2.5" r="1.4"/><circle cx="7.5" cy="2.5" r="1.4"/><circle cx="2.5" cy="8" r="1.4"/><circle cx="7.5" cy="8" r="1.4"/><circle cx="2.5" cy="13.5" r="1.4"/><circle cx="7.5" cy="13.5" r="1.4"/></svg>';
   }
   const order = document.createElement("span");
@@ -708,7 +743,7 @@ function ruleRow(rule, index, state, hitCounts, selectedIds, handlers) {
   toggle.type = "checkbox";
   toggle.className = "rs-switch";
   toggle.checked = rule.enabled !== false;
-  toggle.setAttribute("aria-label", `Enable ${ruleAriaLabel(rule)}`);
+  toggle.setAttribute("aria-label", t("rules.enableRule", { rule: ruleAriaLabel(rule) }));
   toggle.addEventListener("change", () => handlers.toggle(rule.id));
 
   const summary = document.createElement("button");
@@ -722,7 +757,7 @@ function ruleRow(rule, index, state, hitCounts, selectedIds, handlers) {
   payload.textContent = rule.payload;
   const target = document.createElement("small");
   target.className = "rs-rule-target rs-target-pill";
-  target.textContent = rule.target || "No target";
+  target.textContent = rule.target || t("rules.noTarget");
   const badges = document.createElement("span");
   badges.className = "rs-rule-badges";
   const hits = hitCounts.get(rule.id);
@@ -730,7 +765,7 @@ function ruleRow(rule, index, state, hitCounts, selectedIds, handlers) {
     const badge = document.createElement("span");
     badge.className = "rs-hit-badge";
     badge.textContent = hitBadgeText(hits);
-    badge.title = "Current connections matching this rule";
+    badge.title = t("badge.currentConnectionsTitle");
     badges.appendChild(badge);
   }
   const shadow = shadowBadgeFor(rule, index, state.draft.rules, state.shadowWarnings);
@@ -750,8 +785,9 @@ function ruleRow(rule, index, state, hitCounts, selectedIds, handlers) {
     .map((badge) => badge.getAttribute("aria-label") || badge.textContent)
     .join(". ");
   const actionLabel = state.selectMode
-    ? `${selectedIds.has(rule.id) ? "Deselect" : "Select"} ${ruleAriaLabel(rule)}`
-    : `Edit ${ruleAriaLabel(rule)}`;
+    ? t(selectedIds.has(rule.id) ? "rules.deselectRule" : "rules.selectRule",
+        { rule: ruleAriaLabel(rule) })
+    : t("rules.editRule", { rule: ruleAriaLabel(rule) });
   summary.setAttribute(
     "aria-label", badgeText ? `${actionLabel}. ${badgeText}` : actionLabel
   );
@@ -762,9 +798,9 @@ function ruleRow(rule, index, state, hitCounts, selectedIds, handlers) {
 
   const controls = document.createElement("div");
   controls.className = "rs-row-actions rs-rule-actions";
-  controls.appendChild(moveButton("↑", "Move rule up", index === 0, () => handlers.move(rule.id, index - 1)));
-  controls.appendChild(moveButton("↓", "Move rule down", index === count - 1, () => handlers.move(rule.id, index + 1)));
-  controls.appendChild(moveButton("×", `Delete ${ruleAriaLabel(rule)}`, false, () => handlers.remove(rule.id)));
+  controls.appendChild(moveButton("↑", t("rules.moveUp"), index === 0, () => handlers.move(rule.id, index - 1)));
+  controls.appendChild(moveButton("↓", t("rules.moveDown"), index === count - 1, () => handlers.move(rule.id, index + 1)));
+  controls.appendChild(moveButton("×", t("rules.deleteRule", { rule: ruleAriaLabel(rule) }), false, () => handlers.remove(rule.id)));
 
   row.append(grip, order, toggle, summary, controls);
   return row;
@@ -779,4 +815,198 @@ function moveButton(label, ariaLabel, disabled, onClick) {
   button.disabled = disabled;
   button.addEventListener("click", onClick);
   return button;
+}
+
+// --- drag reorder ---------------------------------------------------
+//
+// Pointer Events on the existing grip handle, so mouse, touch and
+// pen share one path (CSS touch-action:none on the handle keeps a
+// touch drag from scrolling the page). The drag itself is visual
+// only -- transform on the row plus an insertion indicator -- and
+// commits exactly one handlers.move() on drop, which is one state
+// mutation and one autosave. Esc / pointercancel abort with no
+// mutation. The arrow buttons remain the keyboard path.
+//
+// Drag is disabled in batch-select mode by construction: the handle
+// is replaced by the selection checkbox there, so there is nothing
+// to grab (and a drag cannot fight checkbox toggling). It is also
+// off while editing is locked (state.editLocked, set by app.js).
+
+// Insertion slot for a pointer Y: 0..rowRects.length, where slot i
+// means "before row i" and slot rowRects.length means "after the
+// last row". A row's midpoint is the boundary between the slots
+// around it. rowRects are {top, height} in the same coordinate
+// space as pointerY, in rendered order.
+export function dropSlotIndex(rowRects, pointerY) {
+  if (!Array.isArray(rowRects) || !rowRects.length) return 0;
+  if (!Number.isFinite(pointerY)) return 0;
+  for (let index = 0; index < rowRects.length; index += 1) {
+    const rect = rowRects[index];
+    if (pointerY < rect.top + rect.height / 2) return index;
+  }
+  return rowRects.length;
+}
+
+// Final index for the dragged rule given a drop slot among the
+// *visible* rows (search may hide some rules; the drop is anchored
+// to the visible neighbour it lands before, or after the last
+// visible row). Returns null when the drop would not change the
+// order or the inputs do not resolve, so the caller can skip the
+// mutation entirely.
+export function resolveDropIndex(rules, draggedId, visibleIds, slot) {
+  if (!Array.isArray(rules) || !Array.isArray(visibleIds) || !visibleIds.length) {
+    return null;
+  }
+  const fromIndex = rules.findIndex((rule) => rule.id === draggedId);
+  if (fromIndex < 0) return null;
+  const clampedSlot = Math.max(
+    0, Math.min(Math.trunc(Number(slot)) || 0, visibleIds.length)
+  );
+  const anchorId = clampedSlot < visibleIds.length
+    ? visibleIds[clampedSlot]
+    : null;
+  if (anchorId === draggedId) return null;
+  let targetIndex;
+  if (anchorId !== null) {
+    targetIndex = rules.findIndex((rule) => rule.id === anchorId);
+  } else {
+    const lastVisible = rules.findIndex(
+      (rule) => rule.id === visibleIds[visibleIds.length - 1]
+    );
+    targetIndex = lastVisible < 0 ? -1 : lastVisible + 1;
+  }
+  if (targetIndex < 0) return null;
+  // Removing the dragged rule first shifts everything after it
+  // down one; the returned index is the rule's final position,
+  // matching the rule-moved action / reorderItems semantics.
+  const finalIndex = targetIndex > fromIndex ? targetIndex - 1 : targetIndex;
+  return finalIndex === fromIndex ? null : finalIndex;
+}
+
+const DRAG_THRESHOLD_PX = 4;
+
+function wireRuleDrag(list, state, handlers) {
+  if (state.selectMode || state.editLocked ||
+      typeof handlers.move !== "function") {
+    return;
+  }
+  let session = null;
+
+  const finish = (commit) => {
+    if (!session) return;
+    const { row, handle, indicator, id, visibleIds, slot, active } = session;
+    session = null;
+    handle.removeEventListener("pointermove", onPointerMove);
+    handle.removeEventListener("pointerup", onPointerUp);
+    handle.removeEventListener("pointercancel", onPointerCancel);
+    document.removeEventListener("keydown", onKeyDown, true);
+    row.classList.remove("is-dragging");
+    row.style.transform = "";
+    list.classList.remove("rs-drag-active");
+    indicator?.remove();
+    if (!commit || !active || slot === null || !row.isConnected) return;
+    const finalIndex = resolveDropIndex(
+      state.draft.rules, id, visibleIds, slot
+    );
+    if (finalIndex !== null) handlers.move(id, finalIndex);
+  };
+
+  const onPointerMove = (event) => {
+    if (!session || event.pointerId !== session.pointerId) return;
+    if (!session.row.isConnected) {
+      // A re-render replaced the list mid-drag; abort cleanly
+      // instead of committing against stale geometry.
+      finish(false);
+      return;
+    }
+    // Include page scroll since pointerdown so the row stays under
+    // the pointer while edge auto-scroll moves the page.
+    const dy = event.clientY - session.startY +
+      (window.scrollY - session.startScrollY);
+    if (!session.active) {
+      if (Math.abs(dy) < DRAG_THRESHOLD_PX) return;
+      session.active = true;
+      session.row.classList.add("is-dragging");
+      list.classList.add("rs-drag-active");
+      session.indicator = document.createElement("div");
+      session.indicator.className = "rs-drop-indicator";
+      session.indicator.setAttribute("aria-hidden", "true");
+      list.appendChild(session.indicator);
+      // offsetTop is layout position (transform does not affect
+      // it), relative to the list, which is position:relative.
+      session.rects = session.rows.map((row) => ({
+        top: row.offsetTop,
+        height: row.offsetHeight
+      }));
+    }
+    event.preventDefault();
+    // Edge auto-scroll so long lists can be dragged past the fold;
+    // geometry below is recomputed from the live list rect, so the
+    // slot stays correct while the page moves under the pointer.
+    if (event.clientY < 56) window.scrollBy(0, -14);
+    else if (event.clientY > window.innerHeight - 56) window.scrollBy(0, 14);
+    session.row.style.transform = `translateY(${dy}px)`;
+    const yInList = event.clientY - list.getBoundingClientRect().top;
+    const slot = dropSlotIndex(session.rects, yInList);
+    session.slot = slot;
+    const rects = session.rects;
+    const boundary = slot < rects.length
+      ? rects[slot].top
+      : rects[rects.length - 1].top + rects[rects.length - 1].height;
+    // Centre the 2px indicator in the inter-row gap.
+    const offset = slot === 0 ? -3 : slot === rects.length ? 2 : -4;
+    session.indicator.style.top = `${boundary + offset}px`;
+    const noop = resolveDropIndex(
+      state.draft.rules, session.id, session.visibleIds, slot
+    ) === null;
+    session.indicator.classList.toggle("is-noop", noop);
+  };
+  const onPointerUp = (event) => {
+    if (session && event.pointerId === session.pointerId) finish(true);
+  };
+  const onPointerCancel = (event) => {
+    if (session && event.pointerId === session.pointerId) finish(false);
+  };
+  const onKeyDown = (event) => {
+    if (event.key === "Escape" && session?.active) {
+      event.preventDefault();
+      event.stopPropagation();
+      finish(false);
+    }
+  };
+
+  list.addEventListener("pointerdown", (event) => {
+    if (session || event.isPrimary === false) return;
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    const handle = event.target.closest?.(".rs-drag-handle");
+    if (!handle || !list.contains(handle)) return;
+    const row = handle.closest("[data-rule-id]");
+    if (!row) return;
+    const rows = [...list.querySelectorAll("[data-rule-id]")];
+    session = {
+      id: row.dataset.ruleId,
+      row,
+      rows,
+      visibleIds: rows.map((entry) => entry.dataset.ruleId),
+      handle,
+      pointerId: event.pointerId,
+      startY: event.clientY,
+      startScrollY: window.scrollY,
+      active: false,
+      slot: null,
+      rects: null,
+      indicator: null
+    };
+    event.preventDefault();
+    try {
+      handle.setPointerCapture(event.pointerId);
+    } catch {
+      // Capture is an optimisation; move/up still land on the
+      // handle while the pointer stays over the row.
+    }
+    handle.addEventListener("pointermove", onPointerMove);
+    handle.addEventListener("pointerup", onPointerUp);
+    handle.addEventListener("pointercancel", onPointerCancel);
+    document.addEventListener("keydown", onKeyDown, true);
+  });
 }

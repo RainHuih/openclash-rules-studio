@@ -313,7 +313,8 @@ body[data-darkmode="false"] .rules-studio {
 .rs-loading span:first-child { height: 4.6rem; border-radius: 16px; }
 @keyframes rs-shimmer { to { background-position: -220% 0; } }
 @media (prefers-reduced-motion: reduce) {
-  .rs-loading span, .rs-library-loading span, .rs-draft-dot { animation: none; }
+  .rs-loading span, .rs-library-loading span, .rs-draft-dot,
+  .rs-spinner { animation: none; }
 }
 
 /* ---------- rules ---------- */
@@ -343,7 +344,7 @@ body[data-darkmode="false"] .rules-studio {
 .rs-draft-menu-item:hover:not(:disabled),
 .rs-draft-menu-item:focus-visible { background: var(--rs-surface-2); }
 .rs-draft-menu-item:disabled { opacity: 0.45; cursor: not-allowed; }
-.rs-rule-list { display: grid; gap: 0.35rem; }
+.rs-rule-list { position: relative; display: grid; gap: 0.35rem; }
 .rs-rules-workspace {
   /* handle | # | On | Type | Match (capped) | spacer | Target | Actions.
      Header and rows share this exact template; the spacer absorbs extra
@@ -372,8 +373,32 @@ body[data-darkmode="false"] .rules-studio {
 .rs-rule-row:hover { border-color: var(--rs-border-strong); }
 .rs-rule-row.is-disabled { opacity: 0.52; }
 .rs-rule-row.is-disabled .rs-rule-match { text-decoration: line-through; }
-.rs-drag-handle { display: grid; place-items: center; color: var(--rs-muted); opacity: 0.55; cursor: grab; }
-.rs-drag-handle svg { width: 0.62rem; height: 1rem; }
+.rs-drag-handle {
+  display: grid; place-items: center; align-self: stretch;
+  color: var(--rs-muted); opacity: 0.55; cursor: grab;
+  /* Pointer Events drag: a touch starting on the handle must drag
+     the row, not scroll the page or select text. */
+  touch-action: none; user-select: none; -webkit-user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+.rs-drag-handle svg { width: 0.62rem; height: 1rem; pointer-events: none; }
+.rs-rule-row:hover .rs-drag-handle { opacity: 0.9; }
+/* Drag reorder: the row follows the pointer via transform (no
+   layout change), the indicator marks the insertion slot. */
+.rs-rule-list.rs-drag-active { user-select: none; -webkit-user-select: none; }
+.rs-rule-row.is-dragging {
+  position: relative; z-index: 5; opacity: 0.95;
+  border-color: var(--rs-accent); box-shadow: var(--rs-shadow-lg);
+  cursor: grabbing;
+}
+.rs-rule-row.is-dragging .rs-drag-handle { cursor: grabbing; opacity: 1; }
+.rs-drop-indicator {
+  position: absolute; left: 0; right: 0; z-index: 6; height: 2px;
+  border-radius: 999px; background: var(--rs-accent-strong);
+  pointer-events: none;
+}
+.rs-drop-indicator.is-noop { opacity: 0.25; }
+.rs-language-toggle { min-width: 3.2rem; }
 .rs-rule-index {
   display: grid; place-items: center; width: 1.7rem; height: 1.7rem;
   border-radius: 50%; background: var(--rs-surface-2);
@@ -463,11 +488,12 @@ body[data-darkmode="false"] .rules-studio {
 /* Rule Lists as a table (like Rules/Library): header and rows share
    one grid template via areas/columns vars, so labels sit exactly
    above their cells. Actions is fixed-width, not auto: the header
-   only holds the "ACTIONS" label while rows hold three buttons, so
-   an auto column would size differently and shift Source. */
+   only holds the "ACTIONS" label while rows hold four buttons
+   (Refresh/Test/Edit/Delete), so an auto column would size
+   differently and shift Source. */
 .rs-providers-workspace {
   --rs-provider-areas: "name type source behavior interval actions";
-  --rs-provider-grid: minmax(9rem, 16rem) 5.5rem minmax(10rem, 1fr) 7rem 8rem 13rem;
+  --rs-provider-grid: minmax(8rem, 14rem) 5rem minmax(9rem, 1fr) 6.5rem 7rem 17.5rem;
 }
 .rs-provider-columns, .rs-filter-columns {
   display: none;
@@ -529,7 +555,28 @@ body[data-darkmode="false"] .rules-studio {
 }
 .rs-provider-behavior { grid-area: behavior; }
 .rs-provider-interval { grid-area: interval; font-variant-numeric: tabular-nums; }
-.rs-provider-actions { grid-area: actions; justify-content: flex-end; flex-wrap: nowrap; }
+.rs-provider-actions {
+  grid-area: actions; justify-content: flex-end;
+  flex-wrap: wrap; gap: 0.4rem; min-width: 0;
+}
+.rs-provider-actions .cbi-button {
+  padding-inline: 0.55rem; white-space: nowrap;
+}
+/* Per-provider Refresh (providers.js): spinner + label while the
+   core reloads that provider; disabled state comes from the
+   button itself, the class only carries layout/cursor. */
+.rs-provider-refresh {
+  display: inline-flex; align-items: center; justify-content: center;
+  gap: 0.4rem;
+}
+.rs-provider-refresh.is-refreshing { cursor: progress; }
+.rs-spinner {
+  width: 0.85em; height: 0.85em; flex: 0 0 auto;
+  border-radius: 50%;
+  border: 2px solid color-mix(in srgb, currentColor 30%, transparent);
+  border-top-color: currentColor;
+  animation: rs-spin 0.8s linear infinite;
+}
 .rs-badge {
   padding: 0.2rem 0.65rem; border-radius: 999px;
   background: var(--rs-surface-2); color: var(--rs-muted);
@@ -810,7 +857,7 @@ body[data-darkmode="false"] .rules-studio {
   .rs-library-card { align-items: start; gap: 0.55rem 0.75rem; }
   .rs-library-card-actions { align-self: center; }
   .rs-providers-workspace {
-    --rs-provider-grid: minmax(7rem, 12rem) 4.8rem minmax(6rem, 1fr) 6rem 6.5rem 11.5rem;
+    --rs-provider-grid: minmax(6rem, 10rem) 4.5rem minmax(5rem, 1fr) 5.5rem 5.5rem 13.5rem;
   }
 }
 @media (max-width: 720px) {
@@ -819,8 +866,7 @@ body[data-darkmode="false"] .rules-studio {
   .rs-header-actions { margin-left: auto; }
   .rs-workspace { padding: 0.85rem; border-radius: 14px; }
   .rs-toolbar { align-items: stretch; flex-direction: column; }
-  .rs-rule-row { grid-template-columns: 1.7rem 2.6rem minmax(0, 1fr); }
-  .rs-drag-handle { display: none; }
+  .rs-rule-row { grid-template-columns: 1.7rem 1.7rem 2.6rem minmax(0, 1fr); }
   .rs-rule-summary { grid-column: auto; grid-template-columns: 1fr; gap: 0.35rem; }
   .rs-rule-summary .rs-target-pill { grid-column: auto; }
   .rs-rule-actions { grid-column: 1 / -1; justify-content: flex-end; opacity: 1; }
@@ -835,7 +881,7 @@ body[data-darkmode="false"] .rules-studio {
     --rs-provider-grid: auto auto minmax(0, 1fr);
   }
   .rs-provider-card { align-items: center; gap: 0.3rem 0.65rem; }
-  .rs-provider-actions { flex-wrap: wrap; }
+  .rs-provider-actions { flex-wrap: wrap; justify-content: flex-end; }
   .rs-provider-interval { text-align: right; }
   .rs-filters-workspace { --rs-filter-grid: 2rem minmax(0, 1fr) auto; }
   .rs-filter-actions { flex-wrap: wrap; }
@@ -1002,4 +1048,80 @@ body[data-darkmode="false"] .rules-studio {
   .rs-rule-badges { grid-column: auto; }
   .rs-backup-row { align-items: stretch; flex-direction: column; }
   .rs-bulk-bar .cbi-button { flex: 1; }
+}
+
+/* ---------- provider-entry search results (tester) ---------- */
+.rs-provider-entry-results { margin-top: 0.2rem; }
+.rs-provider-entry-results > p { margin: 0.4rem 0 0.2rem; }
+.rs-provider-entry-list { margin-top: 0.2rem; }
+/* Provider name gets a real column (wider than the 3rem rule-index
+   column of .rs-fuzzy-row); entry text takes the rest. */
+.rs-provider-entry-row {
+  grid-template-columns: minmax(7rem, 12rem) minmax(0, 1fr) auto;
+}
+.rs-provider-entry-provider {
+  min-width: 0; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap;
+  color: var(--rs-accent-strong); font-weight: 650;
+}
+.rs-provider-entry-text { min-width: 0; overflow-wrap: anywhere; }
+.rs-provider-entry-row > span:last-child {
+  color: var(--rs-muted); font-size: 0.82rem; white-space: nowrap;
+}
+@media (max-width: 720px) {
+  .rs-provider-entry-row {
+    grid-template-columns: minmax(5.5rem, 8rem) minmax(0, 1fr);
+  }
+  .rs-provider-entry-row > span:last-child { grid-column: 2; }
+}
+
+/* ---------- release notes (about, markdown-lite) ---------- */
+.rs-release-notes-section {
+  margin: 0.8rem 0; padding: 0.9rem 1.1rem;
+  border: 1px solid var(--rs-border); border-radius: var(--rs-radius);
+  background: var(--rs-bg); box-shadow: var(--rs-shadow);
+}
+.rs-release-notes-title { margin: 0 0 0.6rem; font-size: 1rem; }
+.rs-release-notes {
+  max-height: 28rem; overflow: auto;
+  line-height: 1.55; overflow-wrap: anywhere;
+}
+.rs-release-notes > :first-child { margin-top: 0; }
+.rs-release-notes > :last-child { margin-bottom: 0; }
+.rs-release-notes p { margin: 0.5rem 0; }
+.rs-release-notes h4, .rs-release-notes h5, .rs-release-notes h6 {
+  margin: 0.9rem 0 0.4rem; line-height: 1.3;
+}
+.rs-release-notes h4 { font-size: 1.02rem; }
+.rs-release-notes h5 { font-size: 0.95rem; }
+.rs-release-notes h6 { font-size: 0.9rem; color: var(--rs-muted); }
+.rs-release-notes ul, .rs-release-notes ol {
+  margin: 0.5rem 0; padding-left: 1.4rem;
+}
+.rs-release-notes li { margin: 0.2rem 0; }
+.rs-release-notes code {
+  padding: 0.1rem 0.35rem; border-radius: 6px;
+  background: var(--rs-code-bg); font-size: 0.88em;
+  overflow-wrap: anywhere;
+}
+.rs-release-notes pre {
+  overflow: auto; margin: 0.6rem 0; padding: 0.8rem;
+  border: 1px solid var(--rs-border); border-radius: var(--rs-radius-sm);
+  background: var(--rs-surface); font-size: 0.85rem; line-height: 1.5;
+}
+.rs-release-notes pre code { padding: 0; background: transparent; }
+.rs-release-notes blockquote {
+  margin: 0.6rem 0; padding: 0.2rem 0.9rem;
+  border-left: 3px solid var(--rs-border-strong);
+  color: var(--rs-muted);
+}
+.rs-release-notes blockquote p { margin: 0.3rem 0; }
+.rs-release-notes hr {
+  border: 0; border-top: 1px solid var(--rs-border); margin: 0.9rem 0;
+}
+.rs-release-notes a {
+  color: var(--rs-accent-strong); text-underline-offset: 0.15em;
+}
+.rs-release-notes-truncated {
+  color: var(--rs-muted); font-size: 0.85rem; font-style: italic;
 }

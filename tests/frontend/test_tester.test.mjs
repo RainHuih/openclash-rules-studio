@@ -93,3 +93,285 @@ test("fuzzy search handles typo, empty and no match", () => {
   assert.deepEqual(fuzzySearchRules(fuzzyRules, "zzzzzz"), []);
   assert.equal(fuzzyScore("", "apple.com"), null);
 });
+
+// --- provider-entry search results ---
+
+import {
+  mergeProviderSearchResults,
+  normalizeProviderSearchResults,
+  providerEntryTestValue
+} from "../../package/luci-app-openclash-rules-studio/root/www/luci-static/resources/openclash-rules-studio/tester.js";
+
+test("normalizeProviderSearchResults accepts backend shape variants", () => {
+  assert.deepEqual(
+    normalizeProviderSearchResults([
+      { provider: "ads", entry: "+.ads.example.com", score: 10 },
+      { provider_name: "cdn", matched_entry: "cdn.example.com" },
+      { provider: "grouped", entries: ["a.example.com", { entry: "b.example.com", score: 3 }] },
+      { provider: "empty", entry: "  " },
+      "loose.example.com"
+    ]),
+    [
+      { provider: "ads", entry: "+.ads.example.com", score: 10 },
+      { provider: "cdn", entry: "cdn.example.com", score: null },
+      { provider: "grouped", entry: "a.example.com", score: null },
+      { provider: "grouped", entry: "b.example.com", score: 3 },
+      { provider: "", entry: "loose.example.com", score: null }
+    ]);
+  assert.deepEqual(
+    normalizeProviderSearchResults({ ads: ["+.ads.example.com"] }),
+    [{ provider: "ads", entry: "+.ads.example.com", score: null }]);
+  assert.deepEqual(
+    normalizeProviderSearchResults({ results: [{ name: "ads", payload: "x.example.com" }] }),
+    [{ provider: "ads", entry: "x.example.com", score: null }]);
+  assert.deepEqual(normalizeProviderSearchResults(null), []);
+  assert.deepEqual(normalizeProviderSearchResults(undefined), []);
+});
+
+test("providerEntryTestValue extracts the domain/IP to hit-test", () => {
+  assert.equal(providerEntryTestValue("+.ads.example.com"), "ads.example.com");
+  assert.equal(providerEntryTestValue("*.ads.example.com"), "ads.example.com");
+  assert.equal(providerEntryTestValue(".ads.example.com"), "ads.example.com");
+  assert.equal(providerEntryTestValue("ads.example.com"), "ads.example.com");
+  assert.equal(
+    providerEntryTestValue("DOMAIN-SUFFIX,ads.example.com"), "ads.example.com");
+  assert.equal(
+    providerEntryTestValue("IP-CIDR,10.0.0.0/8,no-resolve"), "10.0.0.0/8");
+  assert.equal(providerEntryTestValue(""), "");
+  assert.equal(providerEntryTestValue(null), "");
+});
+
+test("mergeProviderSearchResults ranks, tags, dedupes and caps", () => {
+  const ruleResults = [
+    { index: 3, rule: fuzzyRules[2], text: "DOMAIN,apple.com,Proxy", score: 800 },
+    { index: 1, rule: fuzzyRules[0], text: "DOMAIN-SUFFIX,push.apple.com,DIRECT", score: 500 }
+  ];
+  const merged = mergeProviderSearchResults(ruleResults, [
+    { provider: "ads", entry: "+.apple.example.com", score: 900 },
+    { provider: "ads", entry: "+.apple.example.com", score: 100 },
+    { provider: "cdn", entry: "apple-cdn.example.com" }
+  ]);
+  assert.deepEqual(
+    merged.map((item) => [item.kind, item.kind === "rule" ? item.index : item.entry, item.score]),
+    [
+      ["provider", "+.apple.example.com", 900],
+      ["rule", 3, 800],
+      ["rule", 1, 500],
+      ["provider", "apple-cdn.example.com", 0]
+    ]);
+  assert.equal(merged[0].provider, "ads");
+  assert.equal(merged[0].testValue, "apple.example.com");
+  assert.equal(merged[1].rule, fuzzyRules[2]);
+
+  // Ties: rules before provider entries; unscored providers keep
+  // source order; query scores unscored entries.
+  const tied = mergeProviderSearchResults(
+    [{ index: 1, rule: fuzzyRules[0], text: "x", score: 0 }],
+    [{ provider: "a", entry: "one.example.com" },
+     { provider: "b", entry: "two.example.com" }]);
+  assert.deepEqual(tied.map((item) => item.kind), ["rule", "provider", "provider"]);
+  assert.deepEqual(
+    tied.slice(1).map((item) => item.provider), ["a", "b"]);
+  const scored = mergeProviderSearchResults([], [
+    { provider: "a", entry: "+.banana.example.com" },
+    { provider: "b", entry: "+.apple.example.com" }
+  ], { query: "apple" });
+  assert.equal(scored[0].provider, "b");
+  assert.ok(scored[0].score > scored[1].score);
+
+  assert.equal(
+    mergeProviderSearchResults(ruleResults, [
+      { provider: "a", entry: "one.example.com" },
+      { provider: "b", entry: "two.example.com" }
+    ], { providerLimit: 1 }).filter((item) => item.kind === "provider").length,
+    1);
+  assert.equal(mergeProviderSearchResults(ruleResults, [], { limit: 1 }).length, 1);
+  assert.deepEqual(mergeProviderSearchResults(null, null), []);
+  assert.deepEqual(mergeProviderSearchResults(null, null, null), []);
+});
+
+// Minimal nested DOM stub for renderTesterWorkspace.
+class FakeElement {
+  constructor(tag) {
+    this.tagName = tag.toUpperCase();
+    this.children = [];
+    this.attributes = {};
+    this.dataset = {};
+    this.listeners = {};
+    this.className = "";
+    this.disabled = false;
+    this.value = "";
+    this.focused = false;
+    this._text = "";
+  }
+  set textContent(value) { this._text = String(value); this.children = []; }
+  get textContent() {
+    return this._text + this.children.map((child) => child.textContent).join("");
+  }
+  set innerHTML(html) {
+    this.children = [];
+    this._text = "";
+    const stack = [this];
+    const voidTags = new Set(["INPUT", "BR", "HR", "IMG"]);
+    const token = /<(\/?)([a-zA-Z][\w-]*)((?:\s+[\w-]+(?:="[^"]*")?)*)\s*(\/?)>|([^<]+)/g;
+    for (const match of String(html).matchAll(token)) {
+      if (match[5] !== undefined) {
+        if (match[5].trim()) stack.at(-1).appendChild({ textContent: match[5] });
+        continue;
+      }
+      const tag = match[2].toUpperCase();
+      if (match[1] === "/") {
+        while (stack.length > 1 && stack.at(-1).tagName !== tag) stack.pop();
+        if (stack.length > 1) stack.pop();
+        continue;
+      }
+      const element = new FakeElement(tag);
+      for (const attr of match[3].matchAll(/([\w-]+)(?:="([^"]*)")?/g)) {
+        element.attributes[attr[1]] = attr[2] ?? "";
+        if (attr[1] === "class") element.className = attr[2] ?? "";
+      }
+      stack.at(-1).appendChild(element);
+      if (!voidTags.has(tag) && match[4] !== "/") stack.push(element);
+    }
+  }
+  get innerHTML() { return ""; }
+  setAttribute(name, value) { this.attributes[name] = String(value); }
+  getAttribute(name) { return this.attributes[name] ?? null; }
+  appendChild(child) { this.children.push(child); return child; }
+  append(...nodes) { nodes.forEach((node) => this.appendChild(node)); }
+  replaceChildren(...nodes) { this.children = [...nodes]; this._text = ""; }
+  matches(selector) {
+    if (selector.startsWith(".")) {
+      return this.className.split(/\s+/).includes(selector.slice(1));
+    }
+    const attr = selector.match(/^\[([\w-]+)(?:="([^"]*)")?\]$/);
+    if (attr) {
+      return attr[2] === undefined
+        ? attr[1] in this.attributes
+        : this.attributes[attr[1]] === attr[2];
+    }
+    return this.tagName === selector.toUpperCase();
+  }
+  querySelectorAll(selector) {
+    const found = [];
+    for (const child of this.children) {
+      if (!(child instanceof FakeElement)) continue;
+      if (child.matches(selector)) found.push(child);
+      found.push(...child.querySelectorAll(selector));
+    }
+    return found;
+  }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; }
+  addEventListener(type, listener) {
+    (this.listeners[type] ||= []).push(listener);
+  }
+  dispatch(type, event = {}) {
+    (this.listeners[type] || []).forEach((listener) =>
+      listener({ type, preventDefault() {}, ...event }));
+  }
+  focus() { this.focused = true; }
+}
+
+test("tester shows provider entries in a distinct section; click tests like a rule", async () => {
+  const { renderTesterWorkspace } = await import(
+    "../../package/luci-app-openclash-rules-studio/root/www/luci-static/resources/openclash-rules-studio/tester.js"
+  );
+  const previousDocument = globalThis.document;
+  globalThis.document = { createElement: (tag) => new FakeElement(tag) };
+  try {
+    const calls = [];
+    const handlers = {
+      queryChanged: (query) => calls.push(["queryChanged", query]),
+      test: (query) => calls.push(["test", query]),
+      providerEntrySelected: (entry) => calls.push(["selected", entry]),
+      searchProviderEntries: (query) => calls.push(["search", query])
+    };
+    const view = {
+      query: "apple",
+      rules: fuzzyRules,
+      testing: false,
+      result: null,
+      error: null,
+      providerResults: [
+        { provider: "ads", entry: "+.apple.example.com" },
+        { provider: "cdn", entry: "DOMAIN-SUFFIX,apple-cdn.example.com" }
+      ]
+    };
+    const root = renderTesterWorkspace(view, handlers);
+
+    const ruleRows = root.querySelectorAll('[data-action="select-rule"]');
+    assert.equal(ruleRows.length, 3);
+    assert.equal(ruleRows[0].getAttribute("data-index"), "3");
+    assert.equal(ruleRows[0].getAttribute("data-payload"), "apple.com");
+
+    const section = root.querySelector("[data-provider-entry-results]");
+    assert.ok(section, "distinct provider-entry section");
+    assert.match(section.textContent, /Provider entries \(2\)/);
+    const providerRows =
+      section.querySelectorAll('[data-action="select-provider-entry"]');
+    assert.equal(providerRows.length, 2);
+    assert.equal(providerRows[0].getAttribute("data-provider"), "ads");
+    assert.equal(providerRows[0].getAttribute("data-entry"), "+.apple.example.com");
+    assert.equal(providerRows[0].getAttribute("data-test-value"), "apple.example.com");
+    assert.match(providerRows[0].textContent, /ads/);
+    assert.match(providerRows[0].textContent, /\+\.apple\.example\.com/);
+
+    // Provider click: same queryChanged + test path as a rule click,
+    // testing the entry's domain.
+    providerRows[0].dispatch("click");
+    assert.deepEqual(calls, [
+      ["selected", { provider: "ads", entry: "+.apple.example.com", testValue: "apple.example.com" }],
+      ["queryChanged", "apple.example.com"],
+      ["test", "apple.example.com"]
+    ]);
+    assert.equal(
+      root.querySelector("[data-test-input]").value, "apple.example.com");
+
+    // Rule click for comparison: identical handler sequence.
+    calls.length = 0;
+    ruleRows[0].dispatch("click");
+    assert.deepEqual(calls, [
+      ["queryChanged", "apple.com"],
+      ["test", "apple.com"]
+    ]);
+
+    // Keyboard: arrows walk rule section then provider section;
+    // Enter on the provider entry tests it.
+    const keyboardRoot = renderTesterWorkspace(view, handlers);
+    const input = keyboardRoot.querySelector("[data-test-input]");
+    calls.length = 0;
+    for (let i = 0; i < 4; i += 1) input.dispatch("keydown", { key: "ArrowDown" });
+    const active = keyboardRoot.querySelectorAll(".is-active");
+    assert.equal(active.length, 1);
+    assert.equal(active[0].getAttribute("data-action"), "select-provider-entry");
+    input.dispatch("keydown", { key: "Enter" });
+    assert.deepEqual(calls.at(-1), ["test", "apple.example.com"]);
+
+    // Typing on hides stale provider results and notifies the
+    // optional search hook.
+    const staleRoot = renderTesterWorkspace(view, handlers);
+    const staleInput = staleRoot.querySelector("[data-test-input]");
+    calls.length = 0;
+    staleInput.value = "banana";
+    staleInput.dispatch("input");
+    assert.equal(staleRoot.querySelector("[data-provider-entry-results]"), null);
+    assert.deepEqual(calls, [
+      ["queryChanged", "banana"],
+      ["search", "banana"]
+    ]);
+
+    // Options-param form and no-provider-results backward compat.
+    const optionsRoot = renderTesterWorkspace(
+      { ...view, providerResults: undefined }, handlers,
+      { providerResults: view.providerResults, providerResultsQuery: "apple" });
+    assert.ok(optionsRoot.querySelector("[data-provider-entry-results]"));
+    const plainRoot = renderTesterWorkspace(
+      { query: "apple", rules: fuzzyRules, testing: false, result: null, error: null },
+      { queryChanged() {}, test() {} });
+    assert.equal(plainRoot.querySelector("[data-provider-entry-results]"), null);
+    assert.equal(
+      plainRoot.querySelectorAll('[data-action="select-rule"]').length, 3);
+  } finally {
+    globalThis.document = previousDocument;
+  }
+});

@@ -148,7 +148,7 @@ test("restore/import lock first, resume autosave on failure, clear selection", (
 
   // Central lock: dispatch rejects edits, render disables controls.
   assert.match(app, /if \(editLocked\(\) && isDraftEditAction\(action\.type\)\)/);
-  assert.match(app, /that change was not applied/);
+  assert.match(app, /t\("notice\.editLockedBusy"\)/);
   assert.match(app, /if \(editLocked\(\)\) \{[\s\S]*?element\.disabled = true;/);
 });
 
@@ -173,7 +173,7 @@ test("batch focus, preserved bulk target, and hidden-delete guard are wired", ()
   assert.match(app, /batchDeleteConfirmMessage\(selectedRuleIds\.size, hidden\)/);
   assert.match(app, /batchFeedbackMessage\(operation, count, changed\)/);
   assert.match(rulesSource, /state\.bulkTarget \|\| undefined/);
-  assert.match(rulesSource, /hidden by search/);
+  assert.match(rulesSource, /bulk\.hiddenBySearch/);
   assert.match(rulesSource, /toggleSelected\?\.\(rule\.id, "checkbox"\)/);
   assert.match(rulesSource, /toggleSelected\?\.\(rule\.id, "summary"\)/);
 });
@@ -189,7 +189,7 @@ test("dialogs and tabs carry the a11y wiring", () => {
   assert.match(app, /nextTabIndex\(current, event\.key, WORKSPACE_TABS\.length\)/);
   assert.match(app, /scrollIntoView\(\{ block: "nearest", inline: "nearest" \}\)/);
   // Select mode announces Select/Deselect, not Edit.
-  assert.match(rulesSource, /"Deselect" : "Select"/);
+  assert.match(rulesSource, /rules\.deselectRule/);
 });
 
 test("backups reload clears stale result; badges invalidate on edit", () => {
@@ -204,17 +204,17 @@ test("backups reload clears stale result; badges invalidate on edit", () => {
 test("special rule ids never enter a selector; autosave failure surfaces", () => {
   assert.doesNotMatch(app, /\[data-rule-id="\$\{/);
   assert.match(app, /row\.dataset\.ruleId === String\(id\)/);
-  assert.match(app, /Autosave failed: \$\{describeError\(error\)\}/);
-  assert.match(app, /Your edits are still unsaved/);
+  assert.match(app, /t\("notice\.autosaveFailed", \{ message: describeError\(error\) \}\)/);
+  assert.match(app, /error\?\.code === "duplicate_provider_name"/);
 });
 
-test("cache strings are r23 in app imports and main.htm", () => {
+test("cache strings are r23.1 in app imports and main.htm", () => {
   assert.doesNotMatch(app, /r21\.[1-6]/);
-  assert.match(app, /r23/);
+  assert.match(app, /r23\.1/);
   assert.doesNotMatch(mainHtm, /r21\.[1-6]/);
-  assert.equal((mainHtm.match(/r23/g) || []).length, 2);
+  assert.equal((mainHtm.match(/r23\.1/g) || []).length, 2);
   // Every cache-busting ?v= in every frontend module and the view
-  // is r23; no older leftover anywhere in the shipped frontend.
+  // is r23.1; no older leftover anywhere in the shipped frontend.
   const resources = new URL(
     "../../package/luci-app-openclash-rules-studio/root/www/luci-static/resources/openclash-rules-studio/",
     import.meta.url
@@ -226,12 +226,12 @@ test("cache strings are r23 in app imports and main.htm", () => {
     assert.doesNotMatch(source, /r21\.[1-6]/, name);
     for (const match of source.matchAll(/\?v=([^"']+)/g)) {
       cacheStrings += 1;
-      assert.equal(match[1], "0.1.1-r23", `${name}: ${match[0]}`);
+      assert.equal(match[1], "0.1.1-r23.1", `${name}: ${match[0]}`);
     }
   }
-  assert.ok(cacheStrings >= 14, `only ${cacheStrings} cache strings`);
+  assert.ok(cacheStrings >= 17, `only ${cacheStrings} cache strings`);
   for (const match of mainHtm.matchAll(/\?v=([^"']+)/g)) {
-    assert.equal(match[1], "0.1.1-r23");
+    assert.equal(match[1], "0.1.1-r23.1");
   }
 });
 

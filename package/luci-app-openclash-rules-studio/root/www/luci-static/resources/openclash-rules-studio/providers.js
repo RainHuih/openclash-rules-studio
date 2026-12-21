@@ -1,9 +1,21 @@
+import { t, tn } from "./i18n.js?v=0.1.1-r23.1";
+
 export const PROVIDER_FORMATS = ["yaml", "text", "mrs"];
 export const PROVIDER_TYPES = ["http", "file", "inline"];
 export const PROVIDER_BEHAVIORS = ["classical", "domain", "ipcidr"];
 export const PROVIDER_COLUMNS = Object.freeze([
   "Name", "Type", "Source", "Behavior", "Interval", "Actions"
 ]);
+// PROVIDER_COLUMNS stays the stable English contract; the header
+// renders through these keys.
+const PROVIDER_COLUMN_KEYS = Object.freeze({
+  Name: "provider.columnName",
+  Type: "provider.columnType",
+  Source: "provider.columnSource",
+  Behavior: "provider.columnBehavior",
+  Interval: "provider.columnInterval",
+  Actions: "provider.columnActions"
+});
 
 // Options for the provider dialog type/behavior selects. An unknown
 // current value is preserved as a selected "(current)" option (same
@@ -16,7 +28,11 @@ export function providerChoiceOptions(values, current) {
     selected: value === current
   }));
   if (current && !values.includes(current)) {
-    options.push({ value: current, label: `${current} (current)`, selected: true });
+    options.push({
+      value: current,
+      label: t("provider.currentOption", { value: current }),
+      selected: true
+    });
   } else if (!current && options.length) {
     options[0].selected = true;
   }
@@ -101,7 +117,7 @@ export function maskProviderUrl(value) {
     parsed.hash = "";
     return parsed.toString();
   } catch {
-    return "[invalid URL]";
+    return t("provider.invalidUrl");
   }
 }
 
@@ -124,10 +140,10 @@ export function inspectRuleListUrl(value) {
   try {
     parsed = new URL(String(value || "").trim());
   } catch {
-    return { valid: false, error: "Enter a valid HTTP or HTTPS URL" };
+    return { valid: false, error: t("provider.urlInvalid") };
   }
   if (!["http:", "https:"].includes(parsed.protocol)) {
-    return { valid: false, error: "Only HTTP and HTTPS list URLs are supported" };
+    return { valid: false, error: t("provider.urlProtocol") };
   }
 
   const segment = parsed.pathname.split("/").filter(Boolean).pop() || "";
@@ -135,7 +151,7 @@ export function inspectRuleListUrl(value) {
   try {
     decoded = decodeURIComponent(segment);
   } catch {
-    return { valid: false, error: "The URL contains an invalid encoded filename" };
+    return { valid: false, error: t("provider.urlFilename") };
   }
   const format = /\.mrs$/i.test(decoded)
     ? "mrs"
@@ -171,13 +187,16 @@ export function findRuleListConflict(candidate, existing = [], excludeId = null)
   for (const provider of existing) {
     if (!provider || (excludeId && provider.id === excludeId)) continue;
     if (name && String(provider.name || "").trim().toLowerCase() === name) {
-      return { code: "duplicate_name", message: `A list named “${candidate.name}” already exists` };
+      return {
+        code: "duplicate_name",
+        message: t("provider.duplicateName", { name: candidate.name })
+      };
     }
     if (path && String(provider.path || "").trim().replace(/^\.\//, "") === path) {
-      return { code: "duplicate_path", message: "Another list already uses this Provider path" };
+      return { code: "duplicate_path", message: t("provider.duplicatePath") };
     }
     if (url && provider.url && normalizedProviderUrl(provider.url) === url) {
-      return { code: "duplicate_url", message: "This list URL has already been added" };
+      return { code: "duplicate_url", message: t("provider.duplicateUrl") };
     }
   }
   return null;
@@ -205,13 +224,13 @@ export function formatRelativeTime(iso, nowMs = Date.now()) {
   const then = Date.parse(iso || "");
   if (!Number.isFinite(then)) return "";
   const seconds = Math.max(0, Math.floor((nowMs - then) / 1000));
-  if (seconds < 60) return "just now";
+  if (seconds < 60) return t("provider.justNow");
   const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) return `${minutes}m ago`;
+  if (minutes < 60) return t("provider.minutesAgo", { count: minutes });
   const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours}h ago`;
+  if (hours < 24) return t("provider.hoursAgo", { count: hours });
   const days = Math.floor(hours / 24);
-  return days === 1 ? "1d ago" : `${days}d ago`;
+  return t("provider.daysAgo", { count: days });
 }
 
 // One health line per provider: {text, stale} or null when there is
@@ -220,9 +239,11 @@ export function providerHealthLine(health, nowMs = Date.now()) {
   if (!health) return null;
   const parts = [];
   if (health.updated_at) {
-    parts.push(`Updated ${formatRelativeTime(health.updated_at, nowMs)}`);
+    parts.push(t("provider.updatedAgo", {
+      time: formatRelativeTime(health.updated_at, nowMs)
+    }));
   } else if (health.stale) {
-    parts.push("Not downloaded yet");
+    parts.push(t("provider.notDownloaded"));
   }
   if (health.entries !== null && health.entries !== undefined) {
     // A truncated scan counted only part of the file: the count is
@@ -230,13 +251,15 @@ export function providerHealthLine(health, nowMs = Date.now()) {
     const suffix = health.truncated ? "+" : "";
     parts.push(
       health.entries === 1 && !health.truncated
-        ? "1 entry"
-        : `${health.entries}${suffix} entries`
+        ? tn("provider.entriesCount", 1)
+        : t("provider.entriesCount.other", {
+            count: health.entries, suffix
+          })
     );
   } else if (health.truncated) {
-    parts.push("Entry count unavailable (scan limit)");
+    parts.push(t("provider.entryCountUnavailable"));
   }
-  if (health.stale) parts.push("Stale");
+  if (health.stale) parts.push(t("provider.stale"));
   if (!parts.length) return null;
   return { text: parts.join(" \u00b7 "), stale: Boolean(health.stale) };
 }
@@ -249,48 +272,121 @@ export function providerHealthByName(rows) {
   return byName;
 }
 
-export function renderProvider(provider, health = null) {
-  // One cell per PROVIDER_COLUMNS entry (Actions is appended by the
-  // workspace as the last cell) so rows align under the header.
+// Refresh state for one provider. `refreshingProviders` is the set of
+// provider names currently being refreshed (ids are also accepted, as
+// are an array, a Map, or a plain {name: true} object, so callers do
+// not have to convert their bookkeeping shape for the renderer).
+export function isProviderRefreshing(provider, refreshingProviders) {
+  if (!refreshingProviders) return false;
+  const keys = typeof provider === "string"
+    ? [provider]
+    : [provider?.name, provider?.id].filter(
+        (key) => key !== null && key !== undefined && key !== "");
+  if (!keys.length) return false;
+  if (typeof refreshingProviders.has === "function") {
+    return keys.some((key) => refreshingProviders.has(key));
+  }
+  if (Array.isArray(refreshingProviders)) {
+    return keys.some((key) => refreshingProviders.includes(key));
+  }
+  if (typeof refreshingProviders === "object") {
+    return keys.some((key) => Boolean(refreshingProviders[key]));
+  }
+  return false;
+}
+
+function resolveRefreshing(provider, options) {
+  if (options === true) return true;
+  if (!options || typeof options !== "object") return false;
+  if (typeof options.has === "function" || Array.isArray(options)) {
+    return isProviderRefreshing(provider, options);
+  }
+  if (options.refreshing) return true;
+  return isProviderRefreshing(provider, options.refreshingProviders);
+}
+
+// The per-row Refresh button. It lives in the Actions cell that
+// renderProvider emits; the workspace appends Test/Edit/Delete into
+// that same cell, so the row keeps one cell per PROVIDER_COLUMNS
+// entry. Wiring options for the caller (pick ONE, not both, or a
+// click would refresh twice):
+//   * pass handlers.refreshProvider(provider, provider.name) to
+//     renderProvidersWorkspace -- it is attached here, or
+//   * delegate clicks on [data-action="refresh-provider"] and read
+//     the provider name from data-name.
+export function renderProviderRefreshButton(provider, options = {}) {
+  const refreshing = resolveRefreshing(provider, options);
+  const name = provider?.name || "";
+  const label = refreshing ? t("provider.refreshing") : t("provider.refresh");
+  const spinner = refreshing
+    ? '<span class="rs-spinner" aria-hidden="true"></span>'
+    : "";
+  return `<button class="cbi-button rs-provider-refresh${refreshing ? " is-refreshing" : ""}" type="button" data-action="refresh-provider" data-name="${escapeHtml(name)}"${refreshing ? ' disabled aria-busy="true" data-refreshing="true"' : ""} aria-label="${escapeHtml(name ? t("provider.refreshAria", { name }) : t("provider.refreshProviderAria"))}">${spinner}${label}</button>`;
+}
+
+// Backward compatible: renderProvider(provider) and
+// renderProvider(provider, health) render as before, plus the
+// Refresh button. The optional third argument carries refresh
+// state: a Set/array of refreshing provider names, or
+// {refreshingProviders} / {refreshing: true} for this row.
+export function renderProvider(provider, health = null, options = {}) {
+  // One cell per PROVIDER_COLUMNS entry so rows align under the
+  // header; the workspace appends its Test/Edit/Delete buttons into
+  // the Actions cell emitted here, after the Refresh button.
   // Health rides as a muted subtitle inside the Source cell instead
   // of its own full-width grid row, so the card stays one compact
   // row with every other cell vertically centered against it.
   const source = provider.type === "http"
     ? maskProviderUrl(provider.url || "")
-    : provider.path || "Local / inline";
-  const update = provider.interval ? `${provider.interval}s` : "No auto update";
+    : provider.path || t("provider.localInline");
+  const update = provider.interval
+    ? `${provider.interval}s`
+    : t("provider.noAutoUpdate");
   const healthLine = health
     ? `<span class="rs-provider-health${health.stale ? " is-stale" : ""}">${escapeHtml(health.text)}</span>`
     : "";
   return `
     <article class="rs-provider-card" data-provider-id="${escapeHtml(provider.id || "")}">
-      <strong class="rs-provider-name" title="${escapeHtml(provider.name || "(unnamed)")}">${escapeHtml(provider.name || "(unnamed)")}</strong>
+      <strong class="rs-provider-name" title="${escapeHtml(provider.name || t("provider.unnamed"))}">${escapeHtml(provider.name || t("provider.unnamed"))}</strong>
       <span class="rs-provider-type"><span class="rs-badge rs-badge-${escapeHtml(String(provider.type || "other").toLowerCase())}">${escapeHtml(provider.type || "")}</span></span>
       <span class="rs-provider-source-cell"><code class="rs-provider-source" title="${escapeHtml(source)}">${escapeHtml(source)}</code>${healthLine}</span>
       <span class="rs-provider-behavior">${escapeHtml(provider.behavior || "—")}</span>
       <span class="rs-provider-interval">${escapeHtml(update)}</span>
+      <span class="rs-row-actions rs-provider-actions">${renderProviderRefreshButton(provider, options)}</span>
     </article>
   `;
 }
 
-export function renderProvidersWorkspace(state, handlers) {
+// Backward compatible: renderProvidersWorkspace(state, handlers).
+// Refresh wiring (all optional): state.refreshingProviders or
+// options.refreshingProviders (Set/array of names in flight) drives
+// the disabled/spinner state; handlers.refreshProvider(provider,
+// name) is called on click when provided. Without that handler the
+// button is left for the caller's [data-action] delegation.
+export function renderProvidersWorkspace(state, handlers, options = {}) {
+  const refreshingProviders =
+    (options && typeof options === "object" &&
+      (typeof options.has === "function" || Array.isArray(options)
+        ? options
+        : options.refreshingProviders)) ??
+    state.refreshingProviders;
   const root = document.createElement("section");
   root.className = "rs-workspace rs-providers-workspace";
   root.innerHTML = `
     <div class="rs-toolbar">
       <div>
-        <h3>Rule Lists</h3>
-        <p class="rs-muted">${state.draft.providers.length} providers · Adding a URL also creates a RULE-SET rule.</p>
+        <h3>${t("tabs.providers")}</h3>
+        <p class="rs-muted">${tn("provider.summary", state.draft.providers.length)}</p>
       </div>
       <div class="rs-actions">
-        <button class="cbi-button" data-provider-only type="button">Add provider only</button>
-        <button class="cbi-button cbi-button-apply" data-add-list type="button">Add rule list (URL)</button>
+        <button class="cbi-button" data-provider-only type="button">${t("provider.addProviderOnly")}</button>
+        <button class="cbi-button cbi-button-apply" data-add-list type="button">${t("provider.addRuleListUrl")}</button>
       </div>
     </div>
     ${state.draft.providers.length ? `
     <div class="rs-provider-columns" aria-hidden="true">
       ${PROVIDER_COLUMNS.map((label) =>
-        `<span${label === "Actions" ? ' class="rs-provider-column-actions"' : ""}>${label}</span>`
+        `<span${label === "Actions" ? ' class="rs-provider-column-actions"' : ""}>${t(PROVIDER_COLUMN_KEYS[label])}</span>`
       ).join("")}
     </div>` : ""}
     <div class="rs-provider-list"></div>
@@ -299,38 +395,81 @@ export function renderProvidersWorkspace(state, handlers) {
   if (!state.draft.providers.length) {
     const empty = document.createElement("div");
     empty.className = "rs-empty";
-    empty.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 5a2 2 0 0 1 2-2h13v16H6a2 2 0 0 0-2 2z"/><path d="M4 19a2 2 0 0 1 2-2h13"/></svg><p>No rule lists yet. Add one from a URL or the Library.</p>';
+    empty.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 5a2 2 0 0 1 2-2h13v16H6a2 2 0 0 0-2 2z"/><path d="M4 19a2 2 0 0 1 2-2h13"/></svg><p>${t("provider.empty")}</p>`;
     list.appendChild(empty);
   }
   const healthByName = providerHealthByName(state.providerHealth);
   state.draft.providers.forEach((provider) => {
     const wrapper = document.createElement("div");
     const health = providerHealthLine(healthByName.get(provider.name));
-    wrapper.innerHTML = renderProvider(provider, health);
+    wrapper.innerHTML = renderProvider(provider, health, { refreshingProviders });
     const card = wrapper.firstElementChild;
-    const actions = document.createElement("div");
-    actions.className = "rs-row-actions rs-provider-actions";
-    const testButton = actionButton("Test", "Test provider source", async () => {
-      testButton.disabled = true;
-      testButton.textContent = "Testing…";
-      try {
-        await handlers.test(provider);
-      } finally {
-        testButton.disabled = false;
-        testButton.textContent = "Test";
-      }
-    });
+    // Reuse the Actions cell renderProvider emitted (it already
+    // holds the Refresh button); only create one if a future
+    // renderProvider stops emitting it.
+    let actions = wrapper.querySelector(".rs-provider-actions");
+    if (!actions) {
+      actions = document.createElement("div");
+      actions.className = "rs-row-actions rs-provider-actions";
+      card.appendChild(actions);
+    }
+    const refreshButton = wrapper.querySelector('[data-action="refresh-provider"]');
+    if (refreshButton && typeof handlers.refreshProvider === "function") {
+      refreshButton.addEventListener("click", async () => {
+        if (refreshButton.disabled) return;
+        // Local spinner until the handler settles, in case the
+        // caller does not re-render with refreshingProviders; a
+        // caller that does re-render replaces this node anyway.
+        setRefreshButtonState(refreshButton, provider, true);
+        try {
+          await handlers.refreshProvider(provider, provider.name);
+        } finally {
+          setRefreshButtonState(refreshButton, provider, false);
+        }
+      });
+    }
+    const testButton = actionButton(
+      t("provider.test"), t("provider.testAria"), async () => {
+        testButton.disabled = true;
+        testButton.textContent = t("provider.testing");
+        try {
+          await handlers.test(provider);
+        } finally {
+          testButton.disabled = false;
+          testButton.textContent = t("provider.test");
+        }
+      });
     actions.append(
       testButton,
-      actionButton("Edit", `Edit ${provider.name}`, () => handlers.edit(provider)),
-      actionButton("Delete", `Delete ${provider.name}`, () => handlers.remove(provider.id))
+      actionButton(t("common.edit"), t("provider.editAria", { name: provider.name }), () => handlers.edit(provider)),
+      actionButton(t("common.delete"), t("provider.deleteAria", { name: provider.name }), () => handlers.remove(provider.id))
     );
-    card.appendChild(actions);
     list.appendChild(card);
   });
   root.querySelector("[data-add-list]").addEventListener("click", handlers.addList);
   root.querySelector("[data-provider-only]").addEventListener("click", handlers.addProvider);
   return root;
+}
+
+function setRefreshButtonState(button, provider, refreshing) {
+  button.disabled = refreshing;
+  button.classList?.toggle("is-refreshing", refreshing);
+  if (refreshing) {
+    button.setAttribute("aria-busy", "true");
+    button.setAttribute("data-refreshing", "true");
+    button.innerHTML =
+      '<span class="rs-spinner" aria-hidden="true"></span>' +
+      t("provider.refreshing");
+  } else {
+    button.removeAttribute?.("aria-busy");
+    button.removeAttribute?.("data-refreshing");
+    button.textContent = t("provider.refresh");
+  }
+  button.setAttribute(
+    "aria-label",
+    provider?.name
+      ? t("provider.refreshAria", { name: provider.name })
+      : t("provider.refreshProviderAria"));
 }
 
 function actionButton(label, ariaLabel, onClick) {

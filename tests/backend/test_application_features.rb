@@ -507,6 +507,154 @@ class ApplicationFeaturesTest < Minitest::Test
     end
   end
 
+  def stub_mihomo_refresh(result)
+    refreshed = []
+    mihomo = @application.instance_variable_get(:@mihomo)
+    mihomo.define_singleton_method(:refresh_rule_provider) do |name|
+      refreshed << name
+      result
+    end
+    refreshed
+  end
+
+  def test_provider_refresh_live_provider_success
+    refreshed = stub_mihomo_refresh(
+      { "ok" => true, "name" => "SyntheticList", "status" => 204 }
+    )
+    result = @application.provider_refresh({ "name" => "SyntheticList" })
+
+    assert_equal ["SyntheticList"], refreshed
+    assert_equal({ "name" => "SyntheticList", "refreshed" => true,
+                   "status" => 204 }, result)
+  end
+
+  def test_provider_refresh_accepts_draft_only_provider
+    snapshot = OpenclashRulesStudio::FileEditor.new(@rules_path, @filters_path).load
+    draft = snapshot.to_draft
+    draft["providers"] << {
+      "name" => "DraftOnly", "type" => "http", "behavior" => "domain",
+      "url" => "https://example.com/draft.yaml",
+      "path" => "./rule_provider/DraftOnly.yaml", "interval" => 3600
+    }
+    @store.save(draft, snapshot.digest)
+    refreshed = stub_mihomo_refresh(
+      { "ok" => false, "code" => "provider_not_found", "status" => 404,
+        "message" => "controller does not know it" }
+    )
+
+    error = assert_raises(OpenclashRulesStudio::Conflict) do
+      @application.provider_refresh({ "name" => "DraftOnly" })
+    end
+    assert_equal ["DraftOnly"], refreshed
+    assert_equal "provider_not_found", error.code
+  end
+
+  def test_provider_refresh_rejects_unknown_and_invalid_names
+    refreshed = stub_mihomo_refresh({ "ok" => true, "status" => 204 })
+
+    error = assert_raises(OpenclashRulesStudio::Conflict) do
+      @application.provider_refresh({ "name" => "NotAProvider" })
+    end
+    assert_equal "unknown_provider", error.code
+
+    # Exact match only: no trimming/case folding into a real name.
+    error = assert_raises(OpenclashRulesStudio::Conflict) do
+      @application.provider_refresh({ "name" => " syntheticlist " })
+    end
+    assert_equal "unknown_provider", error.code
+
+    [nil, "", 42, "bad\x01name"].each do |bad|
+      error = assert_raises(OpenclashRulesStudio::Conflict) do
+        @application.provider_refresh({ "name" => bad })
+      end
+      assert_equal "invalid_provider_name", error.code, bad.inspect
+    end
+    error = assert_raises(OpenclashRulesStudio::Conflict) do
+      @application.provider_refresh(nil)
+    end
+    assert_equal "invalid_provider_name", error.code
+    assert_empty refreshed
+  end
+
+  def test_provider_refresh_surfaces_controller_error_code
+    stub_mihomo_refresh(
+      { "ok" => false, "code" => "controller_unavailable", "status" => nil,
+        "message" => "Mihomo controller is not reachable" }
+    )
+    error = assert_raises(OpenclashRulesStudio::Conflict) do
+      @application.provider_refresh({ "name" => "SyntheticList" })
+    end
+    assert_equal "controller_unavailable", error.code
+    assert_includes error.message, "not reachable"
+  end
+
+  def test_provider_search_live_providers
+    result = @application.provider_search({ "query" => "example.com" })
+
+    assert_equal "example.com", result["query"]
+    assert_equal ["DOMAIN-SUFFIX,example.com", "DOMAIN,www.example.com"],
+                 result["results"].map { |row| row["entry"] }
+    assert_equal ["SyntheticList"], result["results"].map { |r| r["provider"] }.uniq
+    assert_equal ["classical"], result["results"].map { |r| r["behavior"] }.uniq
+    assert_equal false, result["truncated"]
+
+    error = assert_raises(OpenclashRulesStudio::Conflict) do
+      @application.provider_search({ "query" => "  " })
+    end
+    assert_equal "invalid_query", error.code
+  end
+
+  def test_check_update_includes_capped_release_notes
+    body = "## Changes\r\n- synthetic fix\x01\n" + ("x" * 9_000)
+    release = {
+      "tag_name" => "v99.0.0",
+      "html_url" => "https://github.com/#{OpenclashRulesStudio::REPOSITORY}/releases/tag/v99.0.0",
+      "published_at" => "2026-12-21T00:00:00Z",
+      "body" => body,
+      "assets" => [{ "name" => "pkg.apk" }, "junk"]
+    }
+    @application.define_singleton_method(:fetch_latest_release_json) do
+      [200, JSON.generate(release)]
+    end
+
+    result = @application.check_update
+
+    assert_equal "update_available", result["status"]
+    assert_equal "99.0.0", result["latest"]
+    assert_equal ["pkg.apk"], result["assets"]
+    assert_equal true, result["notes_truncated"]
+    assert_equal OpenclashRulesStudio::Application::MAX_RELEASE_NOTES_CHARS,
+                 result["notes"].length
+    assert result["notes"].start_with?("## Changes\n- synthetic fix\n")
+    refute_includes result["notes"], "\x01"
+    refute_includes result["notes"], "\r"
+  end
+
+  def test_check_update_notes_short_body_and_unavailable_shape
+    release = {
+      "tag_name" => "v0.0.1",
+      "html_url" => "https://example.com/elsewhere",
+      "body" => "short notes",
+      "assets" => []
+    }
+    @application.define_singleton_method(:fetch_latest_release_json) do
+      [200, JSON.generate(release)]
+    end
+    result = @application.check_update
+    assert_equal "short notes", result["notes"]
+    assert_equal false, result["notes_truncated"]
+    # A release_url outside this repository is not passed through.
+    assert_nil result["release_url"]
+
+    @application.define_singleton_method(:fetch_latest_release_json) do
+      [404, ""]
+    end
+    result = @application.check_update
+    assert_equal "unavailable", result["status"]
+    assert_equal "", result["notes"]
+    assert_equal false, result["notes_truncated"]
+  end
+
   private
 
   def write_backup(rules, filters, metadata)

@@ -9,6 +9,7 @@ require_relative "file_editor"
 require_relative "library_catalog"
 require_relative "mihomo_client"
 require_relative "provider_health"
+require_relative "provider_search"
 require_relative "provider_tester"
 require_relative "rule_stats"
 require_relative "rule_tester"
@@ -110,6 +111,12 @@ module OpenclashRulesStudio
       }
     end
 
+    # Release-notes body cap for check_update: enough for a full
+    # bilingual changelog, bounded so the About tab never renders
+    # an unbounded payload. The frontend escapes the text; the
+    # backend only caps it and strips control characters.
+    MAX_RELEASE_NOTES_CHARS = 8_000
+
     # Latest GitHub release for this repository. The repo is private, so
     # an unauthenticated check normally returns 404; report that as
     # "unavailable" instead of failing, and start working automatically
@@ -120,26 +127,59 @@ module OpenclashRulesStudio
         return {
           "status" => "unavailable",
           "current" => VERSION,
+          "notes" => "",
+          "notes_truncated" => false,
           "message" => "GitHub returned #{code}; the repository may be private or the router offline"
         }
       end
 
       release = JSON.parse(body)
+      release = {} unless release.is_a?(Hash)
       tag = release["tag_name"].to_s
+      notes, notes_truncated = release_notes(release)
       {
         "status" => OpenclashRulesStudio.update_available?(tag) ? "update_available" : "up_to_date",
         "current" => VERSION,
         "latest" => tag.sub(/\Av/, ""),
-        "release_url" => release["html_url"],
+        "release_url" => release_url(release),
         "published_at" => release["published_at"],
-        "assets" => Array(release["assets"]).map { |asset| asset["name"] }
+        "assets" => Array(release["assets"])
+                    .select { |asset| asset.is_a?(Hash) }
+                    .map { |asset| asset["name"] },
+        "notes" => notes,
+        "notes_truncated" => notes_truncated
       }
     rescue StandardError => error
       {
         "status" => "unavailable",
         "current" => VERSION,
+        "notes" => "",
+        "notes_truncated" => false,
         "message" => "update check failed: #{error.class.name}: #{error.message}"
       }
+    end
+
+    # [notes, truncated] from the release body. The body only ever
+    # comes from fetch_latest_release_json, whose URL is built
+    # from the hardcoded REPOSITORY -- the client supplies no
+    # repo/version/URL, so notes cannot be pointed elsewhere.
+    def release_notes(release)
+      body = release["body"]
+      return ["", false] unless body.is_a?(String)
+
+      cleaned = body.gsub(/\r\n?/, "\n")
+                    .gsub(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/, "")
+      return [cleaned, false] if cleaned.length <= MAX_RELEASE_NOTES_CHARS
+
+      [cleaned[0, MAX_RELEASE_NOTES_CHARS], true]
+    end
+
+    # Only link to this repository's own release pages, even
+    # though the payload already came from its hardcoded API URL.
+    def release_url(release)
+      url = release["html_url"].to_s
+      prefix = "https://github.com/#{REPOSITORY}/releases/"
+      url.start_with?(prefix) ? url : nil
     end
 
     # Direct first (api.github.com is usually routed fine); only a
@@ -712,6 +752,59 @@ module OpenclashRulesStudio
       }
     end
 
+    # Refresh one rule provider in the running core now
+    # (PUT /providers/rules/{name} via MihomoClient). The name
+    # must exactly match a provider in the draft or the live
+    # rules file: the client cannot ask the controller to refresh
+    # arbitrary names, and a draft-only provider surfaces the
+    # controller's 404 as provider_not_found (apply first).
+    # Success: {"name" =>, "refreshed" => true, "status" =>};
+    # failures raise Conflict with the controller error code.
+    def provider_refresh(payload)
+      name = payload.is_a?(Hash) ? payload["name"] : nil
+      unless name.is_a?(String) && !name.empty? && name.length <= 512 &&
+             !name.match?(/[\x00-\x1f\x7f]/)
+        raise Conflict.new("invalid_provider_name", "provider name is required")
+      end
+
+      known = known_provider_names
+      unless known.include?(name)
+        raise Conflict.new(
+          "unknown_provider",
+          "rule provider \"#{name}\" is not in the draft or live rules"
+        )
+      end
+
+      result = @mihomo.refresh_rule_provider(name)
+      unless result["ok"]
+        raise Conflict.new(result["code"].to_s, result["message"].to_s)
+      end
+
+      { "name" => name, "refreshed" => true, "status" => result["status"] }
+    end
+
+    # Fuzzy entry search across the providers the user is looking
+    # at (draft when one exists, else live -- same set as
+    # provider_health). Ranking/caps live in ProviderSearch;
+    # provider files resolve under the Mihomo home directory.
+    def provider_search(payload)
+      query = payload.is_a?(Hash) ? payload["query"] : nil
+      # Validate before touching files, like test_rule.
+      ProviderSearch.validate_query(query)
+      draft = @draft_store.read
+      providers =
+        if draft
+          heal_empty_mappings(draft)
+          Array(draft["providers"])
+        else
+          Array(@editor.load.providers)
+        end
+      ProviderSearch.new(providers, file_root: RuleTester::DEFAULT_FILE_ROOT)
+                    .search(query)
+    rescue ProviderSearch::InvalidQuery => error
+      raise Conflict.new("invalid_query", error.message)
+    end
+
     def backups(_payload = {})
       { "backups" => BackupHistory.list(backup_dir) }
     end
@@ -964,6 +1057,19 @@ module OpenclashRulesStudio
       draft = @draft_store.read || raise(Conflict.new("no_draft", "draft does not exist"))
       heal_empty_mappings(draft)
       draft
+    end
+
+    # Exact provider names from the draft (when one exists) plus
+    # the live rules file, for provider_refresh validation.
+    def known_provider_names
+      names = []
+      draft = @draft_store.read
+      if draft
+        heal_empty_mappings(draft)
+        names.concat(Array(draft["providers"]).filter_map { |p| p["name"].to_s if p.is_a?(Hash) })
+      end
+      names.concat(Array(@editor.load.providers).filter_map { |p| p["name"].to_s if p.is_a?(Hash) })
+      names.reject(&:empty?).uniq
     end
 
     def changed_provider_names(before, after)

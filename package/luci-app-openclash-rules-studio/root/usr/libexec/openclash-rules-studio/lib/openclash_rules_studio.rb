@@ -12,6 +12,7 @@ require_relative "apply_manager"
 require_relative "backup_history"
 require_relative "draft_transfer"
 require_relative "provider_health"
+require_relative "provider_search"
 require_relative "rule_stats"
 require_relative "self_updater"
 require_relative "shadow_rules"
@@ -40,6 +41,8 @@ module OpenclashRulesStudio
            when "apply-status" then application.apply_status(payload)
            when "rule-stats" then application.rule_stats(payload)
            when "provider-health" then application.provider_health(payload)
+           when "provider-refresh" then application.provider_refresh(payload)
+           when "provider-search" then application.provider_search(payload)
            when "backups" then application.backups(payload)
            when "backup-diff" then application.backup_diff(payload)
            when "backup-restore" then application.backup_restore(payload)

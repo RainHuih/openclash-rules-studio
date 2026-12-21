@@ -34,7 +34,9 @@ module OpenclashRulesStudio
     UNKNOWN_REASONS = {
       "GEOIP" => "needs GeoIP database",
       "GEOSITE" => "needs GeoSite database",
+      "IP-ASN" => "needs IP ASN database",
       "SRC-IP-CIDR" => "needs source IP",
+      "SRC-IP-ASN" => "needs source IP",
       "SRC-PORT" => "needs source port",
       "PROCESS-NAME" => "needs process context",
       "PROCESS-PATH" => "needs process context",
@@ -222,7 +224,10 @@ module OpenclashRulesStudio
       entries
     end
 
-    def self.parse_entry(content, enabled, index, decoded: false)
+    # classical: provider payload entry ("TYPE,payload[,options]",
+    # no target field) -- without this, a trailing no-resolve was
+    # read as the target and IP/GEO entries lost the option.
+    def self.parse_entry(content, enabled, index, decoded: false, classical: false)
       if decoded
         # AST scalar value: already unquoted/unfolded, and a " #"
         # inside it is rule text, not a comment.
@@ -239,7 +244,22 @@ module OpenclashRulesStudio
       type = pieces[0].to_s.strip.upcase
       return nil if type.empty?
 
-      if type == "MATCH"
+      if classical && type == "DOMAIN-REGEX" && pieces.length > 2
+        # Regex payload may contain commas; a trailing no-resolve
+        # is the only option modelled after it.
+        if pieces[-1].to_s.strip.downcase == "no-resolve"
+          payload = pieces[1..-2].join(",")
+          options = ["no-resolve"]
+        else
+          payload = pieces[1..-1].join(",")
+          options = []
+        end
+        target = nil
+      elsif classical
+        payload = pieces[1]
+        target = nil
+        options = pieces[2..-1] || []
+      elsif type == "MATCH"
         payload = nil
         target = pieces[1]
         options = pieces[2..-1] || []
@@ -345,7 +365,23 @@ module OpenclashRulesStudio
       }
     end
 
+    # Entries of one configured provider, through the same loader
+    # RULE-SET evaluation uses (inline payload, yaml/text file,
+    # size/entry caps, realpath symlink safety): {entries:,
+    # truncated:} or {error: reason}. Public so ProviderSearch can
+    # reuse the parsing/safety instead of duplicating it.
+    def provider_entries(name)
+      provider = @providers[name.to_s]
+      return {error: "rule provider \"#{name}\" is not defined"} unless provider
+
+      load_provider(name.to_s, provider)
+    end
+
     private
+
+    def no_resolve?(entry)
+      entry.options.any? { |option| option.to_s.downcase == "no-resolve" }
+    end
 
     # "example.com", "example.com:443", "1.2.3.4", "1.2.3.4:53",
     # "::1", "[::1]:443"; a pasted URL keeps only host[:port].
@@ -437,6 +473,26 @@ module OpenclashRulesStudio
         regex_match(payload, host)
       when "IP-CIDR", "IP-CIDR6"
         cidr_match(entry, input)
+      when "GEOSITE"
+        # GEOSITE is a domain-type rule: it matches on the domain
+        # itself via the GeoSite database, so no-resolve (which
+        # only stops DNS resolution for IP lookups) cannot make it
+        # a definite no-match. Always unknown without the database,
+        # domain or IP input, with or without no-resolve.
+        [:unknown, UNKNOWN_REASONS[entry.type]]
+      when "GEOIP", "IP-ASN"
+        # IP-database rules: the verdict needs data this process
+        # does not have, so it stays unknown -- except a domain
+        # query under no-resolve, which the core must not resolve
+        # to an IP for the lookup, making it a definite no-match
+        # (same contract as IP-CIDR above). SRC-* rules stay
+        # unknown even then: the source side is unknown regardless
+        # of resolution.
+        if input[:kind] == :domain && no_resolve?(entry)
+          [:no, nil]
+        else
+          [:unknown, UNKNOWN_REASONS[entry.type]]
+        end
       when "DST-PORT"
         port_match(payload, input[:port])
       when "RULE-SET"
@@ -492,7 +548,7 @@ module OpenclashRulesStudio
       if input[:kind] == :domain
         # The core resolves the domain unless no-resolve is set; a
         # no-resolve IP rule can never match a domain query.
-        return [:no, nil] if entry.options.include?("no-resolve")
+        return [:no, nil] if no_resolve?(entry)
 
         return [:unknown, "needs DNS resolution"]
       end
@@ -529,7 +585,7 @@ module OpenclashRulesStudio
         return [:unknown, "rule provider \"#{name}\" has unsupported behavior"]
       end
       if behavior == "ipcidr" && input[:kind] == :domain
-        return [:no, nil] if entry.options.include?("no-resolve")
+        return [:no, nil] if no_resolve?(entry)
 
         return [:unknown, "needs DNS resolution"]
       end
@@ -723,7 +779,7 @@ module OpenclashRulesStudio
       when "classical"
         unknown_reason = nil
         entries.each_with_index do |line, idx|
-          sub = self.class.parse_entry(line.sub(/\A-\s+/, ""), true, idx + 1)
+          sub = self.class.parse_entry(line.sub(/\A-\s+/, ""), true, idx + 1, classical: true)
           next unless sub
 
           verdict, reason, = evaluate(sub, input, 1)

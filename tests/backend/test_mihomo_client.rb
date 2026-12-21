@@ -222,3 +222,102 @@ class ProxyCandidatesTest < Minitest::Test
     end
   end
 end
+
+class RefreshRuleProviderTest < Minitest::Test
+  Response = Struct.new(:code, :body)
+
+  def stubbed_client(response)
+    client = OpenclashRulesStudio::MihomoClient.new("/nonexistent/config.yaml")
+    captured = {}
+    client.define_singleton_method(:request) do |request, read_timeout: 3|
+      captured[:request] = request
+      captured[:read_timeout] = read_timeout
+      raise response if response.is_a?(Exception)
+
+      response
+    end
+    [client, captured]
+  end
+
+  def test_refresh_puts_escaped_name_with_longer_timeout
+    client, captured = stubbed_client(Response.new("204", ""))
+    result = client.refresh_rule_provider("My List/甲?x=1")
+
+    assert_equal true, result["ok"]
+    assert_equal "My List/甲?x=1", result["name"]
+    assert_equal 204, result["status"]
+    request = captured[:request]
+    assert_kind_of Net::HTTP::Put, request
+    assert_equal "/providers/rules/My%20List%2F%E7%94%B2%3Fx%3D1", request.path
+    assert_equal 30, captured[:read_timeout]
+  end
+
+  def test_refresh_error_codes
+    {
+      nil => "controller_unavailable",
+      Response.new("0", "") => "controller_unavailable",
+      Response.new("404", '{"message":"provider not found"}') => "provider_not_found",
+      Response.new("401", "") => "controller_unauthorized",
+      Response.new("403", "") => "controller_unauthorized",
+      Response.new("500", '{"message":"fetch failed"}') => "provider_refresh_failed",
+      Errno::ECONNREFUSED.new => "controller_unavailable"
+    }.each do |response, code|
+      client, _captured = stubbed_client(response)
+      result = client.refresh_rule_provider("SyntheticList")
+      assert_equal false, result["ok"], code
+      assert_equal code, result["code"]
+      refute_empty result["message"]
+    end
+  end
+
+  def test_refresh_surfaces_controller_message_capped
+    client, _captured = stubbed_client(
+      Response.new("500", JSON.generate("message" => "x" * 500))
+    )
+    result = client.refresh_rule_provider("SyntheticList")
+
+    assert_includes result["message"], "HTTP 500"
+    assert_operator result["message"].length, :<, 260
+  end
+
+  # End to end over a real socket: loopback endpoint and secret
+  # come from the config file, exactly like controller_groups.
+  def test_refresh_over_real_socket_sends_secret
+    require "socket"
+    server = TCPServer.new("127.0.0.1", 0)
+    port = server.addr[1]
+    request_text = nil
+    thread = Thread.new do
+      socket = server.accept
+      request_text = +""
+      while (line = socket.gets) && line != "\r\n"
+        request_text << line
+      end
+      socket.write("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+      socket.close
+    end
+    begin
+      Dir.mktmpdir do |tmpdir|
+        path = File.join(tmpdir, "config.yaml")
+        File.write(path, <<~YAML)
+          external-controller: 127.0.0.1:#{port}
+          secret: synthetic-secret
+          rules:
+            - MATCH,DIRECT
+        YAML
+        client = OpenclashRulesStudio::MihomoClient.new(
+          path, nil, uci_path: File.join(tmpdir, "missing-uci")
+        )
+        result = client.refresh_rule_provider("SyntheticList")
+
+        assert_equal true, result["ok"]
+        assert_equal 204, result["status"]
+      end
+      thread.join(5)
+      assert_includes request_text, "PUT /providers/rules/SyntheticList HTTP/"
+      assert_includes request_text, "Authorization: Bearer synthetic-secret"
+    ensure
+      server.close
+    end
+  end
+end

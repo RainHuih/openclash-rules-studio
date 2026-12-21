@@ -23,3 +23,22 @@ test("only entering Library triggers a catalog load", () => {
   assert.equal(shouldLoadLibrary("rules", "providers"), false);
   assert.equal(shouldLoadLibrary("library", "library"), false);
 });
+
+test("tabLabel follows the UI language with English fallback", async () => {
+  const { setLanguage } = await import(
+    "../../package/luci-app-openclash-rules-studio/root/www/luci-static/resources/openclash-rules-studio/i18n.js"
+  );
+  const { tabLabel } = await import(
+    "../../package/luci-app-openclash-rules-studio/root/www/luci-static/resources/openclash-rules-studio/tabs.js"
+  );
+  setLanguage("en", { persist: false });
+  assert.equal(tabLabel("providers"), "Rule Lists");
+  setLanguage("zh-cn", { persist: false });
+  try {
+    assert.equal(tabLabel("providers"), "规则集");
+    assert.equal(tabLabel("filters"), "Fake-IP");
+  } finally {
+    setLanguage("en", { persist: false });
+  }
+  assert.equal(tabLabel("nope"), "nope");
+});

@@ -261,6 +261,18 @@ test("provider header and rows share one grid; source truncates", () => {
   assert.match(css, /\.rs-provider-columns \{[^}]*grid-template-columns: var\(--rs-provider-grid\)/);
   assert.match(css, /\.rs-provider-card \{[^}]*grid-template-columns: var\(--rs-provider-grid\)/);
   assert.match(css, /\.rs-provider-source \{[^}]*text-overflow: ellipsis/);
+  // Four action buttons fit: actions column widened past the old
+  // 13rem and wraps instead of overflowing.
+  assert.match(css, /--rs-provider-grid:[^;]*17\.5rem;/);
+  assert.match(css, /\.rs-provider-actions \{[^}]*flex-wrap: wrap/);
+  // Refresh spinner + provider-entry rows + release notes styles.
+  assert.match(css, /\.rs-spinner \{[^}]*animation: rs-spin/);
+  assert.match(css, /\.rs-provider-refresh \{[^}]*inline-flex/);
+  assert.match(css, /\.rs-provider-entry-row \{[^}]*minmax\(7rem, 12rem\)/);
+  assert.match(css, /\.rs-provider-entry-provider \{[^}]*text-overflow: ellipsis/);
+  assert.match(css, /\.rs-release-notes-section \{/);
+  assert.match(css, /\.rs-release-notes \{[^}]*overflow: auto/);
+  assert.match(css, /\.rs-release-notes-truncated \{/);
 });
 
 test("health is a subtitle inside the Source cell, not its own row", () => {
@@ -283,4 +295,218 @@ test("source renders as plain text without a boxed field", () => {
   assert.match(css, /\.rules-studio \.rs-provider-source \{[^}]*border: 0;[^}]*background: transparent/);
   assert.doesNotMatch(css, /has-health/);
   assert.match(css, /\.rs-provider-card \{[^}]*align-items: center/);
+});
+
+// --- per-provider Refresh button ---
+
+test("provider row carries an enabled Refresh button in the Actions cell", () => {
+  const html = renderProvider(provider());
+  assert.match(
+    html,
+    /<span class="rs-row-actions rs-provider-actions"><button class="cbi-button rs-provider-refresh" type="button" data-action="refresh-provider" data-name="Example" aria-label="Refresh Example">Refresh<\/button><\/span>/);
+  assert.doesNotMatch(html, /disabled/);
+  assert.doesNotMatch(html, /rs-spinner/);
+  // Actions cell stays last, after Interval, keeping column order.
+  assert.ok(html.indexOf("rs-provider-interval") <
+    html.indexOf("rs-provider-actions"));
+});
+
+test("refreshingProviders set disables only the refreshing row, with spinner", async () => {
+  const { isProviderRefreshing, renderProviderRefreshButton } = await import(
+    "../../package/luci-app-openclash-rules-studio/root/www/luci-static/resources/openclash-rules-studio/providers.js"
+  );
+  const refreshing = new Set(["Example"]);
+  for (const options of [
+    refreshing,
+    ["Example"],
+    { refreshingProviders: refreshing },
+    { refreshingProviders: ["Example"] },
+    { refreshing: true }
+  ]) {
+    const html = renderProvider(provider(), null, options);
+    assert.match(html, /data-action="refresh-provider" data-name="Example" disabled aria-busy="true" data-refreshing="true"/);
+    assert.match(html, /rs-provider-refresh is-refreshing/);
+    assert.match(html, /<span class="rs-spinner" aria-hidden="true"><\/span>Refreshing…/);
+  }
+  const other = renderProvider(
+    provider({ name: "Other" }), null, { refreshingProviders: refreshing });
+  assert.doesNotMatch(other, /disabled/);
+  assert.match(other, />Refresh<\/button>/);
+
+  assert.equal(isProviderRefreshing(provider(), refreshing), true);
+  assert.equal(isProviderRefreshing("Example", refreshing), true);
+  assert.equal(isProviderRefreshing(provider(), ["provider-1"]), true);
+  assert.equal(isProviderRefreshing(provider(), { Example: true }), true);
+  assert.equal(isProviderRefreshing(provider(), new Map([["Example", 1]])), true);
+  assert.equal(isProviderRefreshing(provider(), new Set()), false);
+  assert.equal(isProviderRefreshing(provider(), null), false);
+  assert.match(
+    renderProviderRefreshButton(provider(), { refreshingProviders: refreshing }),
+    /disabled/);
+});
+
+test("refresh button escapes the provider name in data-name and aria-label", () => {
+  const html = renderProvider(provider({ name: '"><script>alert(1)</script>' }));
+  assert.doesNotMatch(html, /<script>/);
+  assert.match(html, /data-name="&quot;&gt;&lt;script&gt;alert\(1\)&lt;\/script&gt;"/);
+});
+
+// Minimal nested DOM stub: enough for renderProvidersWorkspace,
+// including innerHTML parsing with a tag stack so the Actions cell
+// and its buttons are reachable from the rendered root.
+class FakeElement {
+  constructor(tag) {
+    this.tagName = tag.toUpperCase();
+    this.children = [];
+    this.attributes = {};
+    this.dataset = {};
+    this.listeners = {};
+    this.className = "";
+    this.disabled = false;
+    this._text = "";
+  }
+  get classList() {
+    const element = this;
+    const names = () => element.className.split(/\s+/).filter(Boolean);
+    return {
+      contains: (name) => names().includes(name),
+      toggle: (name, force) => {
+        const next = names().filter((item) => item !== name);
+        if (force ?? !names().includes(name)) next.push(name);
+        element.className = next.join(" ");
+      }
+    };
+  }
+  get firstElementChild() {
+    return this.children.find((child) => child instanceof FakeElement) ?? null;
+  }
+  set textContent(value) { this._text = String(value); this.children = []; }
+  get textContent() {
+    return this._text + this.children.map((child) => child.textContent).join("");
+  }
+  set innerHTML(html) {
+    this.children = [];
+    this._text = "";
+    const stack = [this];
+    const voidTags = new Set(["INPUT", "BR", "HR", "IMG"]);
+    const token = /<(\/?)([a-zA-Z][\w-]*)((?:\s+[\w-]+(?:="[^"]*")?)*)\s*(\/?)>|([^<]+)/g;
+    for (const match of String(html).matchAll(token)) {
+      if (match[5] !== undefined) {
+        if (match[5].trim()) stack.at(-1).appendChild({ textContent: match[5] });
+        continue;
+      }
+      const tag = match[2].toUpperCase();
+      if (match[1] === "/") {
+        while (stack.length > 1 && stack.at(-1).tagName !== tag) stack.pop();
+        if (stack.length > 1) stack.pop();
+        continue;
+      }
+      const element = new FakeElement(tag);
+      for (const attr of match[3].matchAll(/([\w-]+)(?:="([^"]*)")?/g)) {
+        element.attributes[attr[1]] = attr[2] ?? "";
+        if (attr[1] === "class") element.className = attr[2] ?? "";
+        if (attr[1] === "disabled") element.disabled = true;
+      }
+      stack.at(-1).appendChild(element);
+      if (!voidTags.has(tag) && match[4] !== "/") stack.push(element);
+    }
+  }
+  get innerHTML() { return ""; }
+  setAttribute(name, value) { this.attributes[name] = String(value); }
+  getAttribute(name) { return this.attributes[name] ?? null; }
+  removeAttribute(name) { delete this.attributes[name]; }
+  appendChild(child) { this.children.push(child); return child; }
+  append(...nodes) { nodes.forEach((node) => this.appendChild(node)); }
+  matches(selector) {
+    if (selector.startsWith(".")) {
+      return this.className.split(/\s+/).includes(selector.slice(1));
+    }
+    const attr = selector.match(/^\[([\w-]+)(?:="([^"]*)")?\]$/);
+    if (attr) {
+      return attr[2] === undefined
+        ? attr[1] in this.attributes
+        : this.attributes[attr[1]] === attr[2];
+    }
+    return this.tagName === selector.toUpperCase();
+  }
+  querySelectorAll(selector) {
+    const found = [];
+    for (const child of this.children) {
+      if (!(child instanceof FakeElement)) continue;
+      if (child.matches(selector)) found.push(child);
+      found.push(...child.querySelectorAll(selector));
+    }
+    return found;
+  }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; }
+  addEventListener(type, listener) {
+    (this.listeners[type] ||= []).push(listener);
+  }
+  dispatch(type) {
+    return Promise.all(
+      (this.listeners[type] || []).map((listener) => listener({ type })));
+  }
+}
+
+test("workspace refresh button calls refreshProvider and spins until it settles", async () => {
+  const { renderProvidersWorkspace } = await import(
+    "../../package/luci-app-openclash-rules-studio/root/www/luci-static/resources/openclash-rules-studio/providers.js"
+  );
+  const previousDocument = globalThis.document;
+  globalThis.document = { createElement: (tag) => new FakeElement(tag) };
+  try {
+    const calls = [];
+    let settle;
+    const handlers = {
+      addList() {}, addProvider() {}, edit() {}, remove() {}, test() {},
+      refreshProvider: (providerArg, name) => {
+        calls.push([providerArg.name, name]);
+        return new Promise((resolve) => { settle = resolve; });
+      }
+    };
+    const state = {
+      draft: { providers: [provider(), provider({ id: "provider-2", name: "Other" })] },
+      providerHealth: [],
+      refreshingProviders: new Set(["Other"])
+    };
+    const root = renderProvidersWorkspace(state, handlers);
+    const buttons = root.querySelectorAll('[data-action="refresh-provider"]');
+    assert.equal(buttons.length, 2);
+    assert.equal(buttons[0].getAttribute("data-name"), "Example");
+    assert.equal(buttons[0].disabled, false);
+    assert.equal(buttons[1].disabled, true, "refreshingProviders disables Other");
+    assert.match(buttons[1].textContent, /Refreshing…/);
+
+    // Refresh shares the Actions cell with Test/Edit/Delete, first.
+    const actions = root.querySelector(".rs-provider-actions");
+    assert.deepEqual(
+      actions.children
+        .filter((child) => child instanceof FakeElement)
+        .map((child) => child.textContent.trim()),
+      ["Refresh", "Test", "Edit", "Delete"]);
+
+    const clicked = buttons[0].dispatch("click");
+    assert.deepEqual(calls, [["Example", "Example"]]);
+    assert.equal(buttons[0].disabled, true, "local spinner while in flight");
+    assert.match(buttons[0].textContent, /Refreshing…/);
+    assert.equal(buttons[0].getAttribute("aria-busy"), "true");
+    settle();
+    await clicked;
+    assert.equal(buttons[0].disabled, false);
+    assert.equal(buttons[0].textContent, "Refresh");
+    assert.equal(buttons[0].getAttribute("aria-busy"), null);
+
+    // No refreshProvider handler: button stays for data-action
+    // delegation and clicking it here is a no-op, not a crash.
+    const delegated = renderProvidersWorkspace(
+      { draft: { providers: [provider()] }, providerHealth: [] },
+      { addList() {}, addProvider() {}, edit() {}, remove() {}, test() {} },
+      { refreshingProviders: new Set(["Example"]) });
+    const delegatedButton =
+      delegated.querySelector('[data-action="refresh-provider"]');
+    assert.equal(delegatedButton.disabled, true, "options set also works");
+    await delegatedButton.dispatch("click");
+  } finally {
+    globalThis.document = previousDocument;
+  }
 });

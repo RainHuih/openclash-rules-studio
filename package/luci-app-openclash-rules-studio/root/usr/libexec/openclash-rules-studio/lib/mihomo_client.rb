@@ -325,9 +325,78 @@ module OpenclashRulesStudio
       []
     end
 
+    # PUT /providers/rules/{name}: ask the running core to re-fetch
+    # one rule provider now. Endpoint/secret/loopback handling is
+    # exactly #request's (ControllerConfig); the name is escaped as
+    # a single path segment so a provider called "a/b?x" cannot
+    # smuggle extra path or query into the controller URL. The
+    # read timeout matches ApplyManager's provider refresh (the
+    # core downloads the provider before answering, so the default
+    # 3s group-list budget would spuriously fail slow fetches).
+    # Never raises: returns {"ok" => true, "name" =>, "status" =>}
+    # or {"ok" => false, "code" =>, "status" =>, "message" =>}
+    # with code one of controller_unavailable /
+    # controller_unauthorized / provider_not_found /
+    # provider_refresh_failed, for the application layer to surface
+    # as a structured error.
+    def refresh_rule_provider(name)
+      path = "/providers/rules/#{encode_path_segment(name.to_s)}"
+      response = request(Net::HTTP::Put.new(path), read_timeout: 30)
+      return refresh_error("controller_unavailable", nil,
+                           "Mihomo controller is not configured or not reachable") unless response
+
+      status = response.code.to_i
+      if status.between?(200, 299)
+        { "ok" => true, "name" => name.to_s, "status" => status }
+      elsif status.zero?
+        # The trimmed-Ruby curl shim reports transport failures as
+        # code 0 instead of raising.
+        refresh_error("controller_unavailable", nil,
+                      "Mihomo controller is not reachable")
+      elsif status == 404
+        refresh_error(
+          "provider_not_found", status,
+          "Mihomo controller does not know rule provider \"#{name}\" " \
+          "(apply the draft first if it is new)"
+        )
+      elsif status == 401 || status == 403
+        refresh_error("controller_unauthorized", status,
+                      "Mihomo controller rejected the dashboard secret (HTTP #{status})")
+      else
+        detail = controller_error_message(response.body)
+        message = "rule provider refresh failed (HTTP #{status})"
+        message = "#{message}: #{detail}" unless detail.empty?
+        refresh_error("provider_refresh_failed", status, message)
+      end
+    rescue StandardError => error
+      refresh_error("controller_unavailable", nil,
+                    "Mihomo controller request failed (#{error.class.name})")
+    end
+
     private
 
-    def request(request)
+    def refresh_error(code, status, message)
+      { "ok" => false, "code" => code, "status" => status, "message" => message }
+    end
+
+    # Mihomo error bodies are {"message": "..."}; surface that text
+    # (capped, single-line) instead of a bare status. The dispatch
+    # layer redacts secrets from error messages, which matters
+    # here: a fetch failure can echo the provider URL.
+    def controller_error_message(body)
+      parsed = JSON.parse(body.to_s)
+      text = parsed.is_a?(Hash) ? parsed["message"].to_s : ""
+      text = text.gsub(/[\x00-\x1f\x7f]+/, " ").strip
+      text.length > 200 ? "#{text[0, 200]}..." : text
+    rescue StandardError
+      ""
+    end
+
+    def encode_path_segment(value)
+      value.b.gsub(/[^A-Za-z0-9._~-]/) { |byte| format("%%%02X", byte.ord) }
+    end
+
+    def request(request, read_timeout: 3)
       # Primary config only: falling through to a secondary config
       # could send the UCI dashboard password to an endpoint the
       # primary config deliberately disabled.
@@ -343,7 +412,7 @@ module OpenclashRulesStudio
         base.port,
         use_ssl: base.scheme == "https",
         open_timeout: 2,
-        read_timeout: 3
+        read_timeout: read_timeout
       ) { |http| http.request(request) }
     end
   end

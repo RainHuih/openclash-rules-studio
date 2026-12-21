@@ -1,5 +1,6 @@
-import { normalizeFilters } from "./filters.js?v=0.1.1-r23";
-import { resolveRulePosition } from "./providers.js?v=0.1.1-r23";
+import { t, tn } from "./i18n.js?v=0.1.1-r23.1";
+import { normalizeFilters } from "./filters.js?v=0.1.1-r23.1";
+import { resolveRulePosition } from "./providers.js?v=0.1.1-r23.1";
 
 function clone(value) {
   return JSON.parse(JSON.stringify(value));
@@ -121,7 +122,7 @@ function duplicateNameNotice(name) {
   return {
     level: "error",
     code: "duplicate_provider_name",
-    message: `A provider named "${name}" already exists; provider names must be unique`
+    message: t("notice.duplicateProvider", { name })
   };
 }
 
@@ -284,7 +285,7 @@ export function reduce(current, action) {
         notice: {
           level: "warning",
           code: "position_fallback",
-          message: "The selected rule no longer exists; the list rule was inserted at the top"
+          message: t("notice.positionFallbackList")
         }
       } : {});
     }
@@ -327,7 +328,7 @@ export function reduce(current, action) {
         notice: {
           level: "warning",
           code: "position_fallback",
-          message: "The selected rule no longer exists; library rules were inserted at the top"
+          message: t("notice.positionFallbackLibrary")
         }
       } : {});
     }
@@ -337,7 +338,7 @@ export function reduce(current, action) {
         notice: {
           level: action.result.status === "ok" ? "success" : "error",
           message: action.result.status === "ok"
-            ? `Provider source valid (${action.result.rule_count} rules)`
+            ? t("notice.providerValid", { count: action.result.rule_count })
             : action.result.message
         }
       };
@@ -350,7 +351,7 @@ export function reduce(current, action) {
         notice: {
           level: "warning",
           code: "duplicate_filter",
-          message: `${parsed.duplicates} duplicate filters ignored`
+          message: tn("notice.duplicateFilters", parsed.duplicates)
         }
       } : {});
     }
@@ -372,11 +373,12 @@ export function reduce(current, action) {
         fake_ip_filters: current.draft.fake_ip_filters.filter((filter) => filter.id !== action.id)
       });
     case "filter-moved": {
-      const filters = [...current.draft.fake_ip_filters];
-      const oldIndex = filters.findIndex((filter) => filter.id === action.id);
-      if (oldIndex < 0) return current;
-      const [filter] = filters.splice(oldIndex, 1);
-      filters.splice(Math.max(0, Math.min(action.index, filters.length)), 0, filter);
+      const oldIndex = current.draft.fake_ip_filters
+        .findIndex((filter) => filter.id === action.id);
+      const filters = reorderItems(
+        current.draft.fake_ip_filters, oldIndex, action.index
+      );
+      if (filters === current.draft.fake_ip_filters) return current;
       return withDraft(current, { ...current.draft, fake_ip_filters: filters });
     }
     case "rule-added":
@@ -405,12 +407,12 @@ export function reduce(current, action) {
         )
       }, { focusRuleId: action.id });
     case "rule-moved": {
-      const rules = [...current.draft.rules];
-      const oldIndex = rules.findIndex((rule) => rule.id === action.id);
-      if (oldIndex < 0) return current;
-      const [rule] = rules.splice(oldIndex, 1);
-      const index = Math.max(0, Math.min(action.index, rules.length));
-      rules.splice(index, 0, rule);
+      const oldIndex = current.draft.rules
+        .findIndex((rule) => rule.id === action.id);
+      const rules = reorderItems(current.draft.rules, oldIndex, action.index);
+      // Dropping a rule back where it started (or moving an unknown
+      // id) is not a mutation: no dirty flag, no autosave.
+      if (rules === current.draft.rules) return current;
       return withDraft(current, { ...current.draft, rules }, { focusRuleId: action.id });
     }
     case "rules-batch": {
@@ -448,6 +450,26 @@ export function reduce(current, action) {
     default:
       return current;
   }
+}
+
+// Move the item at fromIndex so it ends up at toIndex (clamped to
+// the list). Returns the original array reference when nothing
+// would change -- invalid source, non-numeric target, or the item
+// is already at the clamped target -- so callers can skip the
+// dirty/autosave cycle for a no-op drop.
+export function reorderItems(items, fromIndex, toIndex) {
+  if (!Array.isArray(items)) return items;
+  if (!Number.isInteger(fromIndex) || fromIndex < 0 || fromIndex >= items.length) {
+    return items;
+  }
+  const target = Number(toIndex);
+  if (!Number.isFinite(target)) return items;
+  const index = Math.max(0, Math.min(Math.trunc(target), items.length - 1));
+  if (index === fromIndex) return items;
+  const next = [...items];
+  const [item] = next.splice(fromIndex, 1);
+  next.splice(index, 0, item);
+  return next;
 }
 
 // One batch mutation over the selected rules: set-target, enable,

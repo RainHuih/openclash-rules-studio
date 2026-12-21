@@ -41,6 +41,8 @@ function index()
 	entry({"admin", "services", "openclash", "rules-studio", "api", "apply"}, post("action_apply")).leaf = true
 	entry({"admin", "services", "openclash", "rules-studio", "api", "rule-stats"}, call("action_rule_stats")).leaf = true
 	entry({"admin", "services", "openclash", "rules-studio", "api", "provider-health"}, call("action_provider_health")).leaf = true
+	entry({"admin", "services", "openclash", "rules-studio", "api", "provider-refresh"}, post("action_provider_refresh")).leaf = true
+	entry({"admin", "services", "openclash", "rules-studio", "api", "provider-search"}, post("action_provider_search")).leaf = true
 	entry({"admin", "services", "openclash", "rules-studio", "api", "backups"}, call("action_backups")).leaf = true
 	entry({"admin", "services", "openclash", "rules-studio", "api", "backup-diff"}, call("action_backup_diff")).leaf = true
 	entry({"admin", "services", "openclash", "rules-studio", "api", "backup-restore"}, post("action_backup_restore")).leaf = true
@@ -371,6 +373,18 @@ end
 
 function action_provider_health()
 	if require_xhr() then call_core("provider-health", "{}") end
+end
+
+-- Mutating / query-carrying actions: POST + read_json_body guard
+-- (XHR header or CSRF token), like test-rule.
+function action_provider_refresh()
+	local payload = read_json_body()
+	if payload then call_core("provider-refresh", payload) end
+end
+
+function action_provider_search()
+	local payload = read_json_body()
+	if payload then call_core("provider-search", payload) end
 end
 
 function action_backups()

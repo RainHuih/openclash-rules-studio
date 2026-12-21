@@ -1,0 +1,201 @@
+require_relative "test_helper"
+$LOAD_PATH.unshift File.join(
+  TestPaths::PACKAGE, "root", "usr", "libexec", "openclash-rules-studio", "lib"
+)
+require "provider_search"
+require "tmpdir"
+require "fileutils"
+
+class ProviderSearchTest < Minitest::Test
+  include OpenclashRulesStudio
+
+  def inline(name, behavior, payload)
+    { "name" => name, "type" => "inline", "behavior" => behavior,
+      "payload" => payload }
+  end
+
+  def search(providers, query, root = "/nonexistent")
+    ProviderSearch.new(providers, file_root: root).search(query)
+  end
+
+  def entries(result)
+    result["results"].map { |row| row["entry"] }
+  end
+
+  def test_exact_prefix_substring_ranking_across_providers
+    providers = [
+      inline("B", "domain", ["www.example.com", "example.com.evil.test"]),
+      inline("A", "domain", ["+.example.com", "sub.example.com"])
+    ]
+    result = search(providers, "example.com")
+
+    assert_equal "example.com", result["query"]
+    # "+.example.com" is exact via its bare-domain form; the
+    # prefix hit beats plain substring hits; shorter first there.
+    assert_equal ["+.example.com", "example.com.evil.test",
+                  "sub.example.com", "www.example.com"], entries(result)
+    assert_equal %w[A B A B], result["results"].map { |r| r["provider"] }
+    assert_equal ["domain"], result["results"].map { |r| r["behavior"] }.uniq
+    assert_equal 4, result["scanned"]
+    assert_equal 0, result["skipped_providers"]
+    assert_equal false, result["truncated"]
+  end
+
+  def test_separator_insensitive_and_subsequence_tiers
+    providers = [inline("A", "domain",
+                        ["example.com", "ex-ample.test", "e-x-a-m-p-l-e.test",
+                         "unrelated.test"])]
+    # Separator-insensitive: "example-com" normalises to the same
+    # letters as "example.com".
+    result = search(providers, "example-com")
+    assert_equal "example.com", entries(result).first
+
+    # Subsequence only: e..x..m..p..l in order, never contiguous.
+    result = search(providers, "exmpl")
+    assert_includes entries(result), "example.com"
+    refute_includes entries(result), "unrelated.test"
+  end
+
+  def test_edit_distance_tier_finds_typos_but_not_far_entries
+    providers = [inline("A", "domain",
+                        ["example.com", "exampel.com", "examples.com",
+                         "simple.com", "completely-different.test"])]
+    result = search(providers, "example.com")
+    # Exact first, then the distance-1/2 typos; "simple.com" is
+    # more than 2 edits from the query once normalised.
+    assert_equal "example.com", entries(result).first
+    assert_includes entries(result), "exampel.com"
+    assert_includes entries(result), "examples.com"
+    refute_includes entries(result), "simple.com"
+    refute_includes entries(result), "completely-different.test"
+  end
+
+  def test_classical_payload_and_ipcidr_entries
+    providers = [
+      inline("C", "classical",
+             ["DOMAIN-SUFFIX,classical.example.com",
+              "IP-CIDR,192.0.2.0/24,no-resolve"]),
+      inline("I", "ipcidr", ["198.51.100.0/24", "2001:db8::/32"])
+    ]
+    result = search(providers, "classical.example.com")
+    assert_equal ["DOMAIN-SUFFIX,classical.example.com"], entries(result)
+    assert_equal "classical", result["results"].first["behavior"]
+
+    result = search(providers, "192.0.2.0/24")
+    assert_equal ["IP-CIDR,192.0.2.0/24,no-resolve"], entries(result)
+
+    result = search(providers, "2001:db8")
+    assert_equal ["2001:db8::/32"], entries(result)
+    assert_equal "ipcidr", result["results"].first["behavior"]
+  end
+
+  def test_file_providers_reuse_loader_and_skip_unreadable
+    Dir.mktmpdir do |root|
+      dir = File.join(root, "rule_provider")
+      FileUtils.mkdir_p(dir)
+      File.write(File.join(dir, "ads.yaml"),
+                 "payload:\n  - '+.ads.example.com'\n  - exact.example.net\n")
+      File.write(File.join(dir, "list.txt"), "# comment\n+.tracker.example.com\n")
+      providers = [
+        { "name" => "ads", "type" => "http", "behavior" => "domain",
+          "format" => "yaml", "path" => "./rule_provider/ads.yaml" },
+        { "name" => "list", "type" => "http", "behavior" => "domain",
+          "format" => "text", "path" => "./rule_provider/list.txt" },
+        { "name" => "bin", "type" => "http", "behavior" => "domain",
+          "format" => "mrs", "path" => "./rule_provider/bin.mrs" },
+        { "name" => "gone", "type" => "http", "behavior" => "domain",
+          "format" => "yaml", "path" => "./rule_provider/gone.yaml" },
+        { "name" => "odd", "type" => "http", "behavior" => "weird",
+          "format" => "yaml", "path" => "./rule_provider/ads.yaml" }
+      ]
+      result = search(providers, "example.com", root)
+
+      assert_equal ["+.ads.example.com", "+.tracker.example.com"],
+                   entries(result)
+      assert_equal 3, result["skipped_providers"]
+      assert_equal 3, result["scanned"]
+    end
+  end
+
+  def test_symlink_escape_is_skipped_not_read
+    Dir.mktmpdir do |root|
+      outside = File.join(root, "outside.yaml")
+      File.write(outside, "payload:\n  - '+.secret.example.com'\n")
+      FileUtils.mkdir_p(File.join(root, "rule_provider"))
+      File.symlink(outside, File.join(root, "rule_provider", "ads.yaml"))
+      providers = [{ "name" => "ads", "type" => "file", "behavior" => "domain",
+                     "path" => "./rule_provider/ads.yaml" }]
+      result = search(providers, "secret", root)
+
+      assert_equal [], result["results"]
+      assert_equal 1, result["skipped_providers"]
+    end
+  end
+
+  def test_result_cap_and_truncated_flag
+    payload = (1..80).map { |i| "host#{i}.example.com" }
+    result = search([inline("A", "domain", payload)], "example.com")
+
+    assert_equal ProviderSearch::MAX_RESULTS, result["results"].length
+    assert_equal true, result["truncated"]
+    assert_equal 80, result["scanned"]
+  end
+
+  def test_scan_cap_and_truncated_flag
+    payload = (1..30).map { |i| "host#{i}.example.com" }
+    original = ProviderSearch::MAX_SCANNED
+    verbose = $VERBOSE
+    begin
+      $VERBOSE = nil
+      ProviderSearch.send(:remove_const, :MAX_SCANNED)
+      ProviderSearch.const_set(:MAX_SCANNED, 10)
+      result = search([inline("A", "domain", payload)], "example.com")
+    ensure
+      $VERBOSE = nil
+      ProviderSearch.send(:remove_const, :MAX_SCANNED)
+      ProviderSearch.const_set(:MAX_SCANNED, original)
+      $VERBOSE = verbose
+    end
+
+    assert_equal 10, result["scanned"]
+    assert_equal true, result["truncated"]
+  end
+
+  def test_oversized_entries_are_skipped_with_truncated_flag
+    payload = ["#{"a" * 5_000}.example.com", "example.com"]
+    result = search([inline("A", "domain", payload)], "example.com")
+
+    assert_equal ["example.com"], entries(result)
+    assert_equal true, result["truncated"]
+    assert_equal 2, result["scanned"]
+  end
+
+  def test_duplicate_entries_reported_once_per_provider
+    providers = [
+      inline("A", "domain", ["example.com", "example.com"]),
+      inline("B", "domain", ["example.com"])
+    ]
+    result = search(providers, "example.com")
+
+    assert_equal %w[A B], result["results"].map { |r| r["provider"] }
+  end
+
+  def test_invalid_queries_raise
+    providers = [inline("A", "domain", ["example.com"])]
+    [nil, 42, "", "   ", "a" * 129, "bad\x01query"].each do |bad|
+      assert_raises(ProviderSearch::InvalidQuery, bad.inspect) do
+        search(providers, bad)
+      end
+    end
+  end
+
+  def test_no_providers_and_no_match
+    result = search([], "example.com")
+    assert_equal [], result["results"]
+    assert_equal 0, result["scanned"]
+    assert_equal false, result["truncated"]
+
+    result = search([inline("A", "domain", ["example.com"])], "zzzzzz.test")
+    assert_equal [], result["results"]
+  end
+end

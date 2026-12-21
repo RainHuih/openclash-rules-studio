@@ -13,7 +13,7 @@ view="package/luci-app-openclash-rules-studio/root/usr/lib/lua/luci/view/opencla
   exit 1
 }
 
-for action in state library about check-update self-update save-draft discard-draft validate preview test-provider test-rule apply apply-status rule-stats provider-health backups backup-diff backup-restore draft-export draft-import; do
+for action in state library about check-update self-update save-draft discard-draft validate preview test-provider test-rule apply apply-status rule-stats provider-health provider-refresh provider-search backups backup-diff backup-restore draft-export draft-import; do
   grep -Fq "action_${action//-/_}" "$controller" || {
     echo "missing route handler: $action"
     exit 1
@@ -93,6 +93,14 @@ grep -Fq '"api", "draft-import"}, post("action_draft_import")' "$controller" || 
 }
 grep -Fq '"api", "rule-stats"}, call("action_rule_stats")' "$controller" || {
   echo "rule-stats must use an authenticated GET route"
+  exit 1
+}
+grep -Fq '"api", "provider-refresh"}, post("action_provider_refresh")' "$controller" || {
+  echo "provider-refresh must be a POST route (CSRF guard via read_json_body)"
+  exit 1
+}
+grep -Fq '"api", "provider-search"}, post("action_provider_search")' "$controller" || {
+  echo "provider-search must be a POST route (CSRF guard via read_json_body)"
   exit 1
 }
 echo "controller routes: ok"

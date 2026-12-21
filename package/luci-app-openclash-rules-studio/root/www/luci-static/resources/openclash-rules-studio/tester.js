@@ -1,7 +1,7 @@
 // Rule hit tester: enter a domain or IP (optional :port), see the
 // first definite matching rule and its target, plus any earlier
 // rules that could not be evaluated locally (GEOIP, RULE-SET, ...).
-import { t } from "./i18n.js?v=0.1.1-r23.2";
+import { t } from "./i18n.js?v=0.1.1-r23.5";
 
 // Sequence gate for exact hit tests. begin(query) starts a test
 // and returns its sequence; inputChanged(query) records newer
@@ -26,6 +26,13 @@ export function createHitTestGate() {
       currentQuery = query;
       sequence += 1;
       return true;
+    },
+    // The draft changed under an in-flight test: its result would
+    // describe rules that no longer exist, so it must not land.
+    // latest is untouched, so the stale arrival still clears the
+    // testing flag it owns.
+    invalidate() {
+      sequence += 1;
     },
     isCurrent(candidate) {
       return candidate === sequence;
@@ -67,6 +74,52 @@ export function normalizeTestResult(data) {
     evaluated: Number(data.evaluated || 0),
     disabledSkipped: Number(data.disabled_skipped || 0),
     totalRules: Number(data.total_rules || 0)
+  };
+}
+
+// Provider-entry search freshness. The backend searches the
+// trimmed query and the caller records results under that trimmed
+// form, so the input must be compared trimmed too: typing
+// " example.com " otherwise never matches its own results and
+// they silently never show. Both sides normalize the same way.
+export function isProviderSearchFresh(inputValue, resultsQuery) {
+  const input = String(inputValue ?? "").trim();
+  return input !== "" && input === String(resultsQuery ?? "").trim();
+}
+
+// Mark a hit-test result/error stale after a draft change: it
+// describes rules that may no longer exist, so returning to the
+// Tester must not present it as current. The result stays visible
+// under a stale banner (renderTesterWorkspace) until a fresh test
+// replaces it. No result (or already stale) returns the view
+// unchanged so callers can skip re-render bookkeeping.
+export function markTesterResultStale(view) {
+  if (!view || view.resultStale || (!view.result && !view.error)) {
+    return view;
+  }
+  return { ...view, resultStale: true };
+}
+
+// Clear provider-entry search results after a draft change:
+// they were searched against the previous draft's providers,
+// so showing them as current (or letting an in-flight search
+// land -- the caller bumps its sequence and cancels the
+// debounce timer alongside this) would present entries from
+// providers that may have been edited or removed. Unlike the
+// exact hit-test result there is no stale banner for this
+// section; it simply empties until the next keystroke
+// searches the new draft. Already-empty returns the view
+// unchanged, like markTesterResultStale.
+export function clearProviderSearchResults(view) {
+  if (!view ||
+      (!view.providerResults?.length && !view.providerResultsQuery &&
+       !view.providerSearchError)) {
+    return view;
+  }
+  return {
+    ...view,
+    providerResults: [], providerResultsQuery: "",
+    providerSearchError: null
   };
 }
 
@@ -441,8 +494,7 @@ export function renderTesterWorkspace(view, handlers, options = {}) {
   const renderFuzzy = () => {
     const ruleResults = fuzzySearchRules(view.rules || [], input.value);
     const providerFresh = providerResultsProvided &&
-      input.value.trim() !== "" &&
-      input.value === providerResultsQuery;
+      isProviderSearchFresh(input.value, providerResultsQuery);
     const merged = mergeProviderSearchResults(
       ruleResults,
       providerFresh ? providerResults : [],
@@ -559,6 +611,16 @@ export function renderTesterWorkspace(view, handlers, options = {}) {
   });
   renderFuzzy();
 
+  if ((view.error || view.result) && view.resultStale) {
+    // The draft changed after this test ran; label the result
+    // instead of presenting it as describing the current rules.
+    const stale = document.createElement("p");
+    stale.className = "rs-alert rs-alert-warning";
+    stale.setAttribute("data-tester-result-stale", "");
+    stale.textContent = t("tester.resultStale");
+    resultBox.appendChild(stale);
+    resultBox.classList.add("is-stale");
+  }
   if (view.error) {
     const error = document.createElement("p");
     error.className = "rs-alert rs-alert-error";

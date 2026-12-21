@@ -102,7 +102,14 @@ module OpenclashRulesStudio
           # Preserved verbatim from a non-mapping provider in the file
           # ("P: justastring"); load/render survive it, apply must not.
           findings << finding("error", "#{path}", "invalid_provider_shape", "provider must be a mapping")
-          next
+          # A hybrid carrying known fields alongside _raw renders
+          # as a normal provider (_raw ignored), so its
+          # type/format/path still get judged below instead of
+          # riding the raw exemption past the path whitelist.
+          # Only a pure _raw entry has no fields to judge.
+          if FileEditor::PROVIDER_KEYS.none? { |key| provider.key?(key) }
+            next
+          end
         end
 
         type = provider["type"].to_s

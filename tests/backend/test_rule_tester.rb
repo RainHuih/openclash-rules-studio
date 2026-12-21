@@ -485,4 +485,152 @@ class RuleTesterTest < Minitest::Test
     assert_equal "Proxy", tester(text).test("2001:db8::1")["matched"]["target"]
   end
 
+  # RULE-SET,...,src matrix: ipcidr/classical flip to the
+  # source IP, which the tester does not have -- unknown for
+  # domain and IP input, either option order, with or without
+  # no-resolve (no definite no for a domain, no destination
+  # match for an IP in range). Domain behavior matches on the
+  # domain itself, so src stays deterministic there.
+  def test_ruleset_src_option_matrix
+    providers_by_behavior = {
+      "domain" => [{ "name" => "ads", "type" => "inline",
+                     "behavior" => "domain",
+                     "payload" => ["+.example.com"] }],
+      "ipcidr" => [{ "name" => "ads", "type" => "inline",
+                     "behavior" => "ipcidr",
+                     "payload" => ["192.0.2.0/24"] }],
+      "classical" => [{ "name" => "ads", "type" => "inline",
+                        "behavior" => "classical",
+                        "payload" => ["DOMAIN-SUFFIX,example.com",
+                                      "IP-CIDR,192.0.2.0/24"] }]
+    }
+    inputs = %w[www.example.com 192.0.2.1]
+    %w[src src,no-resolve no-resolve,src SRC].each do |options|
+      text = "rules:\n    - RULE-SET,ads,Proxy,#{options}\n" \
+             "    - MATCH,Fallback\n"
+      providers_by_behavior.each do |behavior, providers|
+        inputs.each do |input|
+          result = RuleTester.from_text(text, providers: providers,
+                                        file_root: "/nonexistent")
+                             .test(input)
+          label = "#{behavior} #{options} vs #{input}"
+          if behavior == "domain" && input == "www.example.com"
+            assert_equal "Proxy", result["matched"]["target"], label
+            assert_equal [], result["preceding_unknowns"], label
+          elsif behavior == "domain"
+            assert_equal "Fallback", result["matched"]["target"], label
+            assert_equal [], result["preceding_unknowns"], label
+          else
+            assert_equal "Fallback", result["matched"]["target"], label
+            assert_equal ["needs source IP"],
+                         result["preceding_unknowns"].map { |u| u["reason"] },
+                         label
+          end
+        end
+      end
+    end
+
+    # Without src the same providers keep destination verdicts.
+    text = "rules:\n    - RULE-SET,ads,Proxy\n    - MATCH,Fallback\n"
+    providers_by_behavior.each do |behavior, providers|
+      inputs.each do |input|
+        result = RuleTester.from_text(text, providers: providers,
+                                      file_root: "/nonexistent")
+                           .test(input)
+        label = "#{behavior} no-src vs #{input}"
+        if behavior == "ipcidr" && input == "www.example.com"
+          assert_equal ["needs DNS resolution"],
+                       result["preceding_unknowns"].map { |u| u["reason"] },
+                       label
+        elsif behavior == "domain" && input == "192.0.2.1"
+          assert_equal "Fallback", result["matched"]["target"], label
+          assert_equal [], result["preceding_unknowns"], label
+        else
+          assert_equal "Proxy", result["matched"]["target"], label
+        end
+      end
+    end
+  end
+
+  # _raw-bypass leak, tester side: a draft provider pointing
+  # classical/text at ./config.yaml must not read it back.
+  # Strict (draft) evaluation refuses the path outright; loose
+  # (live legacy) evaluation still matches but the returned
+  # entry is redacted. A whitelisted draft provider is
+  # unaffected.
+  def test_ruleset_strict_draft_provider_cannot_read_config
+    Dir.mktmpdir do |root|
+      FileUtils.mkdir_p(File.join(root, "rule_provider"))
+      File.write(File.join(root, "config.yaml"),
+                 "DOMAIN,example.com # password: syntheticsecret123\n")
+      File.write(File.join(root, "rule_provider", "ads.list"),
+                 "DOMAIN-SUFFIX,example.com\n")
+      text = "rules:\n    - RULE-SET,ads,Proxy\n    - MATCH,Fallback\n"
+      evil = [{ "name" => "ads", "type" => "file",
+                "behavior" => "classical", "format" => "text",
+                "path" => "./config.yaml", "_raw" => nil }]
+
+      strict = RuleTester.from_text(text, providers: evil, file_root: root,
+                                    strict_providers: true)
+                         .test("example.com")
+      assert_equal "Fallback", strict["matched"]["target"]
+      assert_equal ["rule provider file path is not allowed"],
+                   strict["preceding_unknowns"].map { |u| u["reason"] }
+      refute_includes JSON.generate(strict), "syntheticsecret123"
+
+      live = RuleTester.from_text(text, providers: evil, file_root: root)
+                       .test("example.com")
+      assert_equal "Proxy", live["matched"]["target"]
+      assert_includes live["matched"]["provider_entry"], "[REDACTED]"
+      refute_includes JSON.generate(live), "syntheticsecret123"
+
+      legit = [{ "name" => "ads", "type" => "file",
+                 "behavior" => "classical", "format" => "text",
+                 "path" => "./rule_provider/ads.list" }]
+      result = RuleTester.from_text(text, providers: legit, file_root: root,
+                                    strict_providers: true)
+                         .test("www.example.com")
+      assert_equal "Proxy", result["matched"]["target"]
+      assert_equal "DOMAIN-SUFFIX,example.com",
+                   result["matched"]["provider_entry"]
+    end
+  end
+
+  # Error-path byte accounting: a file read fully and then
+  # rejected (bad YAML / invalid UTF-8 / no payload list)
+  # reports the bytes actually read so provider search can
+  # charge its total budget.
+  def test_provider_entries_error_reports_bytes_read
+    Dir.mktmpdir do |root|
+      dir = File.join(root, "rule_provider")
+      FileUtils.mkdir_p(dir)
+      cases = {
+        "bad.yaml" => "payload: [unclosed\n" + ("#pad\n" * 40),
+        "nopayload.yaml" => "other: #{'x' * 200}\n"
+      }
+      cases.each do |filename, content|
+        File.write(File.join(dir, filename), content)
+        provider = { "name" => "ads", "type" => "file",
+                     "behavior" => "domain", "format" => "yaml",
+                     "path" => "./rule_provider/#{filename}" }
+        loaded = RuleTester.new([], providers: [provider], file_root: root)
+                           .provider_entries("ads", strict: true,
+                                             max_bytes: 1_000_000)
+        assert loaded[:error], filename
+        assert_equal content.bytesize, loaded[:bytes], filename
+      end
+
+      invalid = ("\xFF".b * 200)
+      File.binwrite(File.join(dir, "invalid.yaml"), invalid)
+      provider = { "name" => "ads", "type" => "file",
+                   "behavior" => "domain", "format" => "yaml",
+                   "path" => "./rule_provider/invalid.yaml" }
+      loaded = RuleTester.new([], providers: [provider], file_root: root)
+                         .provider_entries("ads", strict: true,
+                                           max_bytes: 1_000_000)
+      assert_equal "rule provider file is not valid UTF-8", loaded[:error]
+      assert_equal invalid.bytesize, loaded[:bytes]
+    end
+  end
+
 end

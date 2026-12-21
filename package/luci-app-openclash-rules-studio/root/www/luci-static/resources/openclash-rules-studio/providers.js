@@ -1,4 +1,4 @@
-import { t, tn } from "./i18n.js?v=0.1.1-r23.2";
+import { t, tn } from "./i18n.js?v=0.1.1-r23.5";
 
 export const PROVIDER_FORMATS = ["yaml", "text", "mrs"];
 export const PROVIDER_TYPES = ["http", "file", "inline"];
@@ -311,45 +311,116 @@ export function isProviderRefreshing(provider, refreshingProviders) {
 // is gated until apply/discard reloads the live config. Omitting
 // the baseline entirely (legacy callers) keeps Refresh enabled.
 
+// Type-tagged stable encoding for the signature. Plain
+// JSON.stringify is not injective: NaN/Infinity/-Infinity all
+// serialize as null (extra: {a: NaN} collided with
+// {a: Infinity} and {a: null}), undefined array entries become
+// null, and -0 becomes 0. Tagging every node with its type
+// keeps those distinct -- and distinct from a real object that
+// merely looks like a tag, since real objects get the
+// "object" tag too. Keys are sorted so field order is free.
 function stableValue(value) {
-  if (Array.isArray(value)) return value.map(stableValue);
-  if (value && typeof value === "object") {
-    const out = {};
-    Object.keys(value).sort().forEach((key) => {
-      if (value[key] !== undefined) out[key] = stableValue(value[key]);
-    });
-    return out;
+  if (value === null) return ["null"];
+  if (value === undefined) return ["undefined"];
+  if (Array.isArray(value)) return ["array", value.map(stableValue)];
+  switch (typeof value) {
+    case "string":
+      return ["string", value];
+    case "number":
+      if (Number.isNaN(value)) return ["number", "NaN"];
+      if (value === Infinity) return ["number", "Infinity"];
+      if (value === -Infinity) return ["number", "-Infinity"];
+      if (Object.is(value, -0)) return ["number", "-0"];
+      return ["number", value];
+    case "boolean":
+      return ["boolean", value];
+    case "bigint":
+      return ["bigint", String(value)];
+    case "object":
+      return ["object", Object.keys(value).sort().map(
+        (key) => [key, stableValue(value[key])]
+      )];
+    default: // function/symbol: not JSON-representable, tag anyway
+      return [typeof value, String(value)];
   }
-  return value;
 }
+
+// A plain decimal numeric string ("86400", "86400.0", "8.64e4"):
+// the only string form interval normalization may read as a
+// number. No surrounding whitespace, sign-plus, hex or
+// "Infinity"/"NaN" spellings -- those stay raw strings and
+// gate against any live value instead of colliding with it.
+const NUMERIC_STRING = /^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
 
 // Comparable fingerprint of a provider definition. The draft-local
 // id is excluded (a deleted-then-re-added identical provider is
 // still the live one); empty payload/extra and a false
-// url_redacted normalize away, interval compares numerically, and
-// a missing format means the dialog default (yaml), so saving an
-// untouched provider through the dialog does not gate it.
+// url_redacted normalize away, a valid numeric interval compares
+// numerically, and a missing format means the dialog default
+// (yaml), so saving an untouched provider through the dialog
+// does not gate it.
+//
+// Sparse live fields normalize to the dialog's explicit empties:
+// a provider parsed from the live config may omit interval/proxy
+// entirely, while saving it untouched through the dialog writes
+// interval 0 / proxy "" -- the same definition (no auto-update,
+// no download proxy), so both forms drop out of the signature.
+// Interval missing/null/""/0/"0" and empty (or whitespace-only)
+// url/path/proxy likewise drop (the dialog nulls the field that
+// does not apply to the type).
+//
+// Everything else is kept RAW, never trimmed or coerced: the
+// name is the identity the refresh request sends verbatim, and
+// a proxy of " Group " is not the live "Group" -- trimming
+// url/path/proxy used to collide them and enable Refresh for
+// a changed definition. Likewise interval only normalizes for
+// valid numerics (86400 == "86400"); junk strings ("junkA" vs
+// "junkB" both used to become NaN -> JSON null and collide),
+// booleans, arrays and non-finite numbers keep their exact
+// typed encoding via stableValue, so any of them gates.
 export function providerSignature(provider) {
   if (!provider || typeof provider !== "object") return "";
   const { id, ...rest } = provider;
   const normalized = { ...rest };
-  if (!normalized.format) normalized.format = "yaml";
+  if (normalized.format === undefined || normalized.format === null ||
+      normalized.format === "") {
+    normalized.format = "yaml";
+  }
   if (Array.isArray(normalized.payload) && !normalized.payload.length) {
     delete normalized.payload;
   }
+  // (An empty array counts too: drafts saved through the old
+  // Lua JSON round-trip carry extra as [] instead of {}.)
   if (normalized.extra && typeof normalized.extra === "object" &&
       !Object.keys(normalized.extra).length) {
     delete normalized.extra;
   }
-  if (!normalized.url_redacted) delete normalized.url_redacted;
-  if (normalized.interval !== undefined && normalized.interval !== null &&
-      normalized.interval !== "") {
-    normalized.interval = Number(normalized.interval);
-  }
-  ["name", "url", "path", "proxy"].forEach((key) => {
-    if (typeof normalized[key] === "string") {
-      normalized[key] = normalized[key].trim();
+  if (normalized.url_redacted === false) delete normalized.url_redacted;
+  const interval = normalized.interval;
+  if (interval === undefined || interval === null || interval === "") {
+    delete normalized.interval;
+  } else if (typeof interval === "number") {
+    // NaN/Infinity are not 0: they stay and encode distinctly.
+    if (interval === 0) delete normalized.interval;
+  } else if (typeof interval === "string" && NUMERIC_STRING.test(interval)) {
+    const numeric = Number(interval);
+    if (numeric === 0) {
+      delete normalized.interval;
+    } else if (Number.isFinite(numeric)) {
+      normalized.interval = numeric;
     }
+    // Overflow ("1e999" -> Infinity) keeps the raw string, so
+    // it collides with neither Infinity nor other overflows.
+  }
+  // Any other interval (junk string, boolean, array, object)
+  // is kept exactly as-is for stableValue to encode.
+  ["url", "path", "proxy"].forEach((key) => {
+    const value = normalized[key];
+    if (typeof value === "string" && value.trim() === "") {
+      delete normalized[key];
+    }
+    // Non-empty strings keep their raw whitespace; non-strings
+    // keep their type. Neither is trimmed or coerced.
   });
   Object.keys(normalized).forEach((key) => {
     if (normalized[key] === undefined || normalized[key] === null) {
@@ -360,12 +431,13 @@ export function providerSignature(provider) {
 }
 
 // Baseline snapshot: provider name -> signature for a live
-// provider list. Duplicate names keep the first (names are unique
-// in a valid draft; the reducer rejects duplicates).
+// provider list. Names key the map verbatim (no trim -- see
+// providerSignature). Duplicate names keep the first (names are
+// unique in a valid draft; the reducer rejects duplicates).
 export function liveProviderSignatures(providers) {
   const signatures = new Map();
   (Array.isArray(providers) ? providers : []).forEach((provider) => {
-    const name = String(provider?.name || "").trim();
+    const name = typeof provider?.name === "string" ? provider.name : "";
     if (name && !signatures.has(name)) {
       signatures.set(name, providerSignature(provider));
     }
@@ -387,7 +459,9 @@ export function providerRefreshState(provider, baseline) {
       hint: t("provider.refreshUnknownHint")
     };
   }
-  const name = String(provider?.name || "").trim();
+  // Exact name, no trim: refresh sends this name verbatim, so a
+  // whitespace-padded draft name must not match the live provider.
+  const name = typeof provider?.name === "string" ? provider.name : "";
   if (!name || !baseline.has(name)) {
     return {
       enabled: false,

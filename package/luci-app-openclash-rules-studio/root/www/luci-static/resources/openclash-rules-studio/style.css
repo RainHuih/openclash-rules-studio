@@ -403,6 +403,23 @@ body[data-darkmode="false"] .rules-studio {
    before the drop (the touch cancel affordance; Esc also cancels). */
 .rs-drop-indicator.is-cancel { opacity: 0; }
 .rs-rule-row.is-dragging.is-drag-cancel { opacity: 0.45; }
+/* Explicit cancel target shown while dragging: fixed on screen so
+   touch can reach it even when the list spans the full width and
+   its bounds sit at the screen edge. Armed (release would cancel)
+   when the pointer is on it or outside the list bounds. */
+.rs-drag-cancel-zone {
+  position: fixed; left: 50%; bottom: 1.25rem; z-index: 60;
+  transform: translateX(-50%);
+  padding: 0.7rem 1.15rem; border-radius: 999px;
+  border: 1px solid var(--rs-border-strong);
+  background: var(--rs-bg); color: var(--rs-muted);
+  box-shadow: var(--rs-shadow-lg);
+  font-size: 0.85rem; font-weight: 650; white-space: nowrap;
+  pointer-events: none; user-select: none; -webkit-user-select: none;
+}
+.rs-drag-cancel-zone.is-armed {
+  border-color: var(--rs-error); color: var(--rs-error);
+}
 .rs-language-toggle { min-width: 3.2rem; }
 .rs-rule-index {
   display: grid; place-items: center; width: 1.7rem; height: 1.7rem;
@@ -655,6 +672,9 @@ body[data-darkmode="false"] .rules-studio {
   background: #0b1220; color: #e5e7eb; font-size: 0.85rem; line-height: 1.55;
 }
 .rs-fuzzy-list { display: grid; gap: 0.4rem; margin: 0.5rem 0 1rem; max-height: 24rem; overflow: auto; }
+/* Hit-test result from before a draft change: banner stays full
+   strength, the stale result itself dims. */
+[data-test-result].is-stale > :not([data-tester-result-stale]) { opacity: 0.6; }
 .rs-fuzzy-row {
   display: grid; grid-template-columns: 3rem minmax(0, 1fr) auto;
   gap: 0.65rem; align-items: center; padding: 0.55rem 0.85rem;

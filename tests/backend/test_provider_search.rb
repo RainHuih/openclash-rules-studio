@@ -408,4 +408,46 @@ class ProviderSearchTest < Minitest::Test
     assert_equal [], result["results"]
     assert_equal true, result["truncated"]
   end
+
+  # Error-path budget: a provider file read fully and then
+  # rejected (bad YAML / invalid UTF-8 / no payload list) must
+  # charge its bytes against the total budget. Budget is one
+  # byte short of bad+good: if the bad read were free, the
+  # good provider would be searched and found; charged, it is
+  # refused unread. Exact-fit budget finds it (no overcharge).
+  def test_search_charges_bytes_for_rejected_provider_files
+    good = "payload:\n  - good.example.com\n"
+    bad_contents = {
+      "bad-yaml" => "payload: [unclosed\n" + ("#pad\n" * 120),
+      "no-payload" => "other: #{'x' * 600}\n",
+      "invalid-utf8" => ("\xFF".b * 600)
+    }
+    bad_contents.each do |label, bad|
+      Dir.mktmpdir do |root|
+        dir = File.join(root, "rule_provider")
+        FileUtils.mkdir_p(dir)
+        File.binwrite(File.join(dir, "bad.yaml"), bad)
+        File.write(File.join(dir, "good.yaml"), good)
+        providers = %w[bad good].map do |name|
+          { "name" => name, "type" => "file", "behavior" => "domain",
+            "format" => "yaml", "path" => "./rule_provider/#{name}.yaml" }
+        end
+
+        short = ProviderSearch.new(
+          providers, file_root: root,
+          max_total_bytes: bad.bytesize + good.bytesize - 1
+        ).search("example.com")
+        assert_equal [], entries(short), label
+        assert_equal 2, short["skipped_providers"], label
+        assert_equal true, short["truncated"], label
+
+        exact = ProviderSearch.new(
+          providers, file_root: root,
+          max_total_bytes: bad.bytesize + good.bytesize
+        ).search("example.com")
+        assert_equal ["good.example.com"], entries(exact), label
+        assert_equal 1, exact["skipped_providers"], label
+      end
+    end
+  end
 end

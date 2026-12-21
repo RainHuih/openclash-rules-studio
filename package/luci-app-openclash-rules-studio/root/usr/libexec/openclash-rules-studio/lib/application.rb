@@ -122,10 +122,13 @@ module OpenclashRulesStudio
     # release payload is tens of KiB, so 1 MiB is generous, and
     # neither route may buffer an unbounded body on the router.
     MAX_RELEASE_JSON_BYTES = 1024 * 1024
-    # Total monotonic budget for the direct fetch (connect +
-    # body), matching the proxy route's curl --max-time 10. The
-    # per-read timeout alone does not bound a slow trickle that
-    # keeps resetting it.
+    # Total monotonic budget for the whole check-update fetch:
+    # direct route and proxy fallback share one deadline, so a
+    # slow direct trickle cannot spend 10s and then hand the
+    # proxy route a fresh 10s. The per-read timeout alone does
+    # not bound a trickle that keeps resetting it (body chunks
+    # re-shrink it; the header drip needs the worker-thread
+    # deadline in direct_release_fetch).
     MAX_RELEASE_FETCH_SECONDS = 10.0
 
     # Direct release fetch exceeded the body cap or the total
@@ -201,38 +204,129 @@ module OpenclashRulesStudio
     # transport failure (no HTTP response at all) retries through
     # the discovered local Mihomo proxy, mirroring SelfUpdater's
     # download routes in reverse. Returns [http_code, body].
-    #
-    # The body is streamed under the same 1 MiB cap the proxy
-    # route enforces with curl --max-filesize, and the whole
-    # fetch under a monotonic deadline: response.body would
-    # buffer an unbounded payload, and a slow trickle can keep
-    # a per-read timeout alive indefinitely. On the trimmed
-    # router the Net::HTTP shim downloads via curl, so the cap
-    # is also handed to it (max_body_bytes, feature-detected --
-    # real Net::HTTP::Get has no such writer) to abort the
-    # transfer instead of filling its tempfile, and the
-    # remaining deadline shrinks its --max-time.
     def fetch_latest_release_json
       deadline = monotonic_now + MAX_RELEASE_FETCH_SECONDS
+      code, body = direct_release_fetch(deadline)
+      return [code, body] unless code.zero?
+
+      proxy_latest_release_json(deadline) || [0, ""]
+    rescue StandardError
+      proxy_latest_release_json(deadline) || raise
+    end
+
+    # Direct release fetch under the shared monotonic deadline.
+    #
+    # The body is streamed under the same 1 MiB cap the proxy
+    # route enforces with curl --max-filesize: response.body
+    # would buffer an unbounded payload. read_timeout is
+    # re-shrunk to the remaining deadline after every body
+    # chunk (real Net::HTTP propagates the setter to its
+    # socket), because a chunk arriving just before the
+    # deadline would otherwise arm the next read with a fresh
+    # full timeout.
+    #
+    # That still does not bound the response HEADERS on real
+    # Net::HTTP: status/headers are read inside http.request,
+    # before the block runs, and its readuntil re-arms the
+    # full read_timeout for every byte, so a header drip of
+    # one byte per fraction of the timeout stretches the
+    # fetch unboundedly (measured: 0.3s/byte against a 0.5s
+    # read_timeout took 11.7s). No per-read timeout can fix
+    # that, so the real-Net::HTTP fetch runs in a worker
+    # thread joined only until the deadline; on expiry the
+    # socket is finished from this thread (waking the blocked
+    # read at once -- max_retries: 0 stops Net::HTTP from
+    # silently retrying the idempotent GET on a fresh
+    # connection and stretching past the deadline again),
+    # with Thread#kill as the backstop for a worker stuck
+    # somewhere finish cannot reach (connect/DNS). Both
+    # cleanup joins are bounded, so the caller returns at
+    # the deadline plus at most that bounded cleanup, and
+    # the worker/socket do not leak on the drip path.
+    #
+    # On the trimmed router the Net::HTTP shim downloads via
+    # curl, whose --max-time (the remaining deadline, handed
+    # over through read_timeout) already bounds the whole
+    # transfer including headers, and the body cap is handed
+    # to it (max_body_bytes, feature-detected -- real
+    # Net::HTTP::Get has no such writer) to abort instead of
+    # filling its tempfile. Killing a worker thread there
+    # would orphan the curl child, so the shim path stays
+    # inline exactly as before.
+    #
+    # host/port/use_ssl/path are parameters only so tests can
+    # point the real-Net::HTTP path at a local slow-drip
+    # server with a scaled-down deadline; production callers
+    # use the defaults (the hardcoded repository).
+    def direct_release_fetch(deadline, host: "api.github.com", port: 443,
+                             use_ssl: true,
+                             path: "/repos/#{REPOSITORY}/releases/latest")
+      remaining = deadline - monotonic_now
+      raise ReleaseFetchLimit, "release fetch deadline exceeded" if remaining <= 0
+
+      # Path-string request: the trimmed-router Net::HTTP compat shim
+      # only accepts a path, not a URI object.
+      request = Net::HTTP::Get.new(path)
+      request["Accept"] = "application/vnd.github+json"
+      request["User-Agent"] = "openclash-rules-studio/#{VERSION}"
+      if request.respond_to?(:max_body_bytes=)
+        request.max_body_bytes = MAX_RELEASE_JSON_BYTES
+        return perform_direct_release_fetch(
+          deadline, remaining, host, port, use_ssl, request, shim: true
+        )
+      end
+
+      http = nil
+      # The worker never raises: Thread#join re-raises an
+      # unprocessed worker exception, which would mask the
+      # deadline error below with the IOError the socket
+      # finish provokes. The outcome is handed back through
+      # the box and re-raised here instead, preserving the
+      # proxy-fallback rescue in fetch_latest_release_json.
+      outcome = nil
+      worker = Thread.new do
+        Thread.current.report_on_exception = false
+        begin
+          outcome = [:ok, perform_direct_release_fetch(
+            deadline, remaining, host, port, use_ssl, request, shim: false
+          ) { |started_http| http = started_http }]
+        rescue Exception => error # re-raised in the caller below
+          outcome = [:error, error]
+        end
+      end
+      if worker.join(remaining)
+        status, payload = outcome
+        raise payload if status == :error
+
+        return payload
+      end
+
+      close_release_http(http)
+      unless worker.join(0.5)
+        worker.kill
+        worker.join(0.5)
+      end
+      raise ReleaseFetchLimit, "release fetch deadline exceeded"
+    end
+
+    def perform_direct_release_fetch(deadline, remaining, host, port,
+                                     use_ssl, request, shim:)
       code = 0
       # Binary while streaming (chunks arrive as bytes); the
       # completed JSON text is re-tagged UTF-8 on return.
       body = +"".b
-      # Path-string request: the trimmed-router Net::HTTP compat shim
-      # only accepts a path, not a URI object.
-      Net::HTTP.start(
-        "api.github.com", 443, use_ssl: true, open_timeout: 5, read_timeout: 8
-      ) do |http|
-        request = Net::HTTP::Get.new("/repos/#{REPOSITORY}/releases/latest")
-        request["Accept"] = "application/vnd.github+json"
-        request["User-Agent"] = "openclash-rules-studio/#{VERSION}"
-        if request.respond_to?(:max_body_bytes=)
-          request.max_body_bytes = MAX_RELEASE_JSON_BYTES
-        end
-        remaining = deadline - monotonic_now
-        raise ReleaseFetchLimit, "release fetch deadline exceeded" if remaining <= 0
-
-        http.read_timeout = remaining if http.respond_to?(:read_timeout=)
+      options = {
+        use_ssl: use_ssl,
+        open_timeout: [5.0, remaining].min,
+        read_timeout: remaining
+      }
+      # The shim's Net::HTTP.start takes only the three options
+      # above; max_retries is real-Net::HTTP only (see the
+      # header-drip note in direct_release_fetch).
+      options[:max_retries] = 0 unless shim
+      Net::HTTP.start(host, port, **options) do |http|
+        yield http if block_given?
+        shrink_read_timeout(http, deadline)
         http.request(request) do |response|
           code = response.code.to_i
           response.read_body do |chunk|
@@ -240,17 +334,34 @@ module OpenclashRulesStudio
             if body.bytesize > MAX_RELEASE_JSON_BYTES
               raise ReleaseFetchLimit, "release response exceeds the size limit"
             end
-            if monotonic_now >= deadline
-              raise ReleaseFetchLimit, "release fetch deadline exceeded"
-            end
+            shrink_read_timeout(http, deadline)
           end
         end
       end
-      return [code, body.force_encoding(Encoding::UTF_8)] unless code.zero?
+      [code, body.force_encoding(Encoding::UTF_8)]
+    end
 
-      proxy_latest_release_json || [0, ""]
+    # Finish the worker's connection from the deadline thread:
+    # closing the socket wakes its blocked header/body read
+    # immediately instead of waiting out read_timeout. A
+    # worker that already finished (or a test double without
+    # started?) is a no-op.
+    def close_release_http(http)
+      http.finish if http && http.respond_to?(:started?) && http.started?
     rescue StandardError
-      proxy_latest_release_json || raise
+      nil
+    end
+
+    # Arm the next socket read with only the time left until
+    # the shared deadline; past it, fail as a transport error
+    # (the proxy fallback then sees the same expired deadline
+    # and does not start).
+    def shrink_read_timeout(http, deadline)
+      remaining = deadline - monotonic_now
+      raise ReleaseFetchLimit, "release fetch deadline exceeded" if remaining <= 0
+
+      http.read_timeout = remaining if http.respond_to?(:read_timeout=)
+      remaining
     end
 
     def monotonic_now
@@ -259,15 +370,30 @@ module OpenclashRulesStudio
       Time.now.to_f
     end
 
-    def proxy_latest_release_json
+    # Proxy fallback under the SAME deadline as the direct
+    # route (combined budget): curl gets only the remaining
+    # time as --max-time (connect capped inside it), and the
+    # command_capture kill timer is the remaining time too --
+    # no fresh 10s + slack after a slow direct attempt. An
+    # already-expired deadline does not start curl at all.
+    def proxy_latest_release_json(deadline = nil)
+      deadline ||= monotonic_now + MAX_RELEASE_FETCH_SECONDS
+      return nil if deadline - monotonic_now <= 0
+
       scheme, port = ControllerConfig.proxy_candidates(
         config_paths: @mihomo.config_paths
       ).first
       return nil unless scheme && port
 
+      # Re-measure after candidate discovery: whatever it cost
+      # comes out of the same budget.
+      remaining = deadline - monotonic_now
+      return nil if remaining <= 0
+
       result = Runtime.command_capture(
         "curl", "--silent", "--show-error",
-        "--connect-timeout", "5", "--max-time", "10",
+        "--connect-timeout", format("%.3f", [5.0, remaining].min),
+        "--max-time", format("%.3f", remaining),
         "--proxy", "#{scheme}://127.0.0.1:#{port}",
         "--proto", "=https",
         "--max-filesize", MAX_RELEASE_JSON_BYTES.to_s,
@@ -275,7 +401,7 @@ module OpenclashRulesStudio
         "--header", "User-Agent: openclash-rules-studio/#{VERSION}",
         "--write-out", "\n%{http_code}",
         "https://api.github.com/repos/#{REPOSITORY}/releases/latest",
-        timeout: 15
+        timeout: remaining
       )
       return nil unless result.status.success?
 
@@ -429,9 +555,19 @@ module OpenclashRulesStudio
     # must remain editable -- the validator still blocks apply).
     # _raw providers are preserved verbatim from a non-mapping
     # live entry and carry no fields to judge; apply is blocked
-    # for them by the validator.
+    # for them by the validator. The exemption holds only when
+    # NO known provider field is present: rendering ignores _raw
+    # whenever known fields exist, so a crafted hybrid
+    # ({_raw: nil, behavior: classical, format: text,
+    # path: ./config.yaml}) is a real provider pointing at the
+    # main config and must pass the same type/format/path gate
+    # as any other -- otherwise RULE-SET evaluation would read
+    # config lines back out through provider_entry.
     def validate_provider_save_fields(provider)
-      return if provider.key?("_raw")
+      if provider.key?("_raw") &&
+         FileEditor::PROVIDER_KEYS.none? { |key| provider.key?(key) }
+        return
+      end
 
       type = provider["type"]
       if !type.nil? && !ProviderPath.valid_type?(type)
@@ -623,7 +759,14 @@ module OpenclashRulesStudio
         providers = snapshot.providers || []
         source = "live"
       end
-      RuleTester.from_text(rules_text, providers: providers)
+      # Draft providers are client-supplied: strict ProviderPath
+      # whitelist, so a stored draft (saved before the save gate,
+      # or via any future bypass) cannot point RULE-SET
+      # evaluation at ./config.yaml and read it back through
+      # provider_entry. Live providers keep loose legacy-path
+      # evaluation with a redacted entry.
+      RuleTester.from_text(rules_text, providers: providers,
+                           strict_providers: source == "draft")
                 .test(input).merge("source" => source)
     rescue RuleTester::InvalidInput => error
       raise Conflict.new("invalid_test_input", error.message)

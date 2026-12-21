@@ -1,5 +1,6 @@
 require_relative "runtime"
 require_relative "file_editor"
+require_relative "redactor"
 
 module OpenclashRulesStudio
   # Local, no-network evaluation of the rule list against one domain
@@ -72,9 +73,17 @@ module OpenclashRulesStudio
     # walking the draft hash) keeps managed rules, unmanaged lines
     # (GEOIP/MATCH/AND/... the editor does not model) and disabled
     # rules in exactly the order apply would write them.
-    def self.from_text(rules_text, providers: [], file_root: DEFAULT_FILE_ROOT)
+    # strict_providers: the providers came from a client-saved
+    # draft, so RULE-SET evaluation enforces the shared
+    # ProviderPath whitelist exactly like provider search (see
+    # provider_entries). Live-file providers keep the loose
+    # resolution so legacy paths in an existing config still
+    # evaluate; their matched entry is redacted either way.
+    def self.from_text(rules_text, providers: [], file_root: DEFAULT_FILE_ROOT,
+                       strict_providers: false)
       entries = ast_entries(rules_text.to_s) || line_entries(rules_text.to_s)
-      new(entries, providers: providers, file_root: file_root)
+      new(entries, providers: providers, file_root: file_root,
+          strict_providers: strict_providers)
     end
 
     # Entries from the YAML AST: the top-level `rules` sequence's
@@ -312,7 +321,8 @@ module OpenclashRulesStudio
       end
     end
 
-    def initialize(entries, providers: [], file_root: DEFAULT_FILE_ROOT)
+    def initialize(entries, providers: [], file_root: DEFAULT_FILE_ROOT,
+                   strict_providers: false)
       @entries = entries
       @providers = {}
       Array(providers).each do |provider|
@@ -322,6 +332,7 @@ module OpenclashRulesStudio
         @providers[name] = provider unless name.empty?
       end
       @file_root = file_root.to_s
+      @strict_providers = !!strict_providers
       @provider_cache = {}
     end
 
@@ -372,17 +383,21 @@ module OpenclashRulesStudio
     # ProviderSearch can reuse the parsing/safety instead of
     # duplicating it.
     #
-    # strict: (provider search) additionally enforces the shared
+    # strict: (provider search, and RULE-SET evaluation of a
+    # client-saved draft) additionally enforces the shared
     # ProviderPath policy -- type must be http/file/inline, format
     # yaml/text/mrs or absent, and a configured path must be on
-    # the rule_provider/proxy_provider whitelist. Search returns
-    # entry text to the client, so it must never read a file the
-    # validator would have rejected (the loose loader below
-    # accepts any relative path under the OpenClash home, which
-    # includes the main config). RULE-SET evaluation keeps the
-    # loose resolution: it only reports match/no-match for the
-    # provider the live rules already reference, and live
-    # configs with legacy paths must keep evaluating.
+    # the rule_provider/proxy_provider whitelist. Both return
+    # entry text to the client (search rows, provider_entry), so
+    # neither may read a file the validator would have rejected
+    # (the loose loader below accepts any relative path under
+    # the OpenClash home, which includes the main config: a
+    # crafted draft provider {behavior: classical, format: text,
+    # path: ./config.yaml} otherwise leaks config lines verbatim
+    # as the matched entry). RULE-SET evaluation of the live
+    # file keeps the loose resolution -- live configs with
+    # legacy paths must keep evaluating -- and provider_entry
+    # passes Redactor.text on every route as defence in depth.
     #
     # max_bytes: caps this load against a caller-wide byte
     # budget (provider search across providers). A file larger
@@ -623,19 +638,36 @@ module OpenclashRulesStudio
       unless %w[domain ipcidr classical].include?(behavior)
         return [:unknown, "rule provider \"#{name}\" has unsupported behavior"]
       end
+      # `src` on RULE-SET flips ipcidr/classical matching to the
+      # source IP (same contract as IP-CIDR,...,src): the tester
+      # has no source IP, so the verdict is unknown for domain
+      # and IP input alike -- in particular no-resolve cannot
+      # make it a definite no for a domain, and an IP input must
+      # not be matched against the destination. Domain behavior
+      # matches on the domain itself, so src changes nothing
+      # there and stays deterministic.
+      if behavior != "domain" &&
+         entry.options.any? { |option| option.to_s.downcase == "src" }
+        return [:unknown, "needs source IP"]
+      end
       if behavior == "ipcidr" && input[:kind] == :domain
         return [:no, nil] if no_resolve?(entry)
 
         return [:unknown, "needs DNS resolution"]
       end
 
-      loaded = load_provider(name, provider)
+      loaded = load_provider(name, provider, strict: @strict_providers)
       return [:unknown, loaded[:error]] if loaded[:error]
 
       verdict, detail = evaluate_provider_entries(behavior, loaded, input)
       case verdict
       when :match
-        [:match, nil, {"provider" => name, "provider_entry" => detail}]
+        # The entry is file content returned to the client; a
+        # credential-shaped line (live legacy path, or a secret
+        # that lives in a real provider file) is masked, exactly
+        # like provider-search rows.
+        [:match, nil,
+         {"provider" => name, "provider_entry" => Redactor.text(detail.to_s)}]
       when :unknown
         [:unknown, detail]
       else
@@ -738,6 +770,13 @@ module OpenclashRulesStudio
     end
 
     def load_provider_file(name, provider, format, strict: false, max_bytes: nil)
+      # Bytes actually read, charged to the caller's budget on
+      # EVERY path once the file has been read -- including the
+      # error returns below (invalid UTF-8, bad YAML, no payload
+      # list, unsupported format). Reporting 0 there let a search
+      # read a full 16 MiB bad file per provider without ever
+      # denting its 32 MiB total budget.
+      bytes_read = 0
       candidate, allowed_dir, error =
         resolve_provider_path(name, provider, strict: strict)
       return {error: error} if error
@@ -775,12 +814,18 @@ module OpenclashRulesStudio
 
       limit = max_bytes ? [MAX_PROVIDER_BYTES, max_bytes].min : MAX_PROVIDER_BYTES
       content = File.binread(real_path, limit + 1)
+      bytes_read = content.bytesize
       if content.bytesize > limit
+        # The file grew past the pre-read size check; charge
+        # what was actually read, not 0.
         return {error: "rule provider file exceeds the size limit",
-                truncated: true, bytes: 0}
+                truncated: true, bytes: bytes_read}
       end
       content = content.force_encoding(Encoding::UTF_8)
-      return {error: "rule provider file is not valid UTF-8"} unless content.valid_encoding?
+      unless content.valid_encoding?
+        return {error: "rule provider file is not valid UTF-8",
+                bytes: bytes_read}
+      end
 
       if format == "text"
         entries_result(content.lines, bytes_override: content.bytesize)
@@ -789,15 +834,19 @@ module OpenclashRulesStudio
         # yes/on as boolean true, Mihomo reads them as strings.
         parsed = FileEditor.load_yaml(content)
         payload = parsed.is_a?(Hash) ? parsed["payload"] : nil
-        return {error: "rule provider file has no payload list"} unless payload.is_a?(Array)
+        unless payload.is_a?(Array)
+          return {error: "rule provider file has no payload list",
+                  bytes: bytes_read}
+        end
 
         entries_result(payload.map(&:to_s),
                        bytes_override: content.bytesize)
       else
-        {error: "rule provider format \"#{format}\" cannot be evaluated locally"}
+        {error: "rule provider format \"#{format}\" cannot be evaluated locally",
+         bytes: bytes_read}
       end
     rescue StandardError
-      {error: "rule provider file could not be parsed"}
+      {error: "rule provider file could not be parsed", bytes: bytes_read.to_i}
     end
 
     # Returns [candidate_path, allowed_dir, error_or_nil].

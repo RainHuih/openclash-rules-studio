@@ -1,4 +1,5 @@
 require_relative "test_helper"
+require "socket"
 require_relative "../../package/luci-app-openclash-rules-studio/root/usr/libexec/openclash-rules-studio/lib/application"
 
 # Integration tests for the rule-stats / provider-health / shadow /
@@ -256,6 +257,78 @@ class ApplicationFeaturesTest < Minitest::Test
       assert_equal "invalid_draft_import", error.code
     end
     assert_nil @store.read
+  end
+
+  # Import goes through the same save gate: a _raw hybrid
+  # pointing at ./config.yaml is rejected, not stored.
+  def test_draft_import_rejects_raw_hybrid_provider_path
+    imported = {
+      "rules" => [{ "id" => "r1", "enabled" => true, "type" => "RULE-SET",
+                    "payload" => "Evil", "target" => "Proxy",
+                    "options" => [] }],
+      "providers" => [{ "id" => "p1", "name" => "Evil",
+                        "behavior" => "classical", "format" => "text",
+                        "path" => "./config.yaml", "extra" => {},
+                        "_raw" => nil }],
+      "fake_ip_filters" => []
+    }
+    error = assert_raises(OpenclashRulesStudio::Conflict) do
+      @application.draft_import({ "draft" => imported })
+    end
+    assert_equal "invalid_provider_path", error.code
+    assert_nil @store.read
+  end
+
+  # End-to-end leak regression: even a draft stored before the
+  # save gate existed (written straight to the store here)
+  # cannot make RULE-SET testing read ./config.yaml -- draft
+  # evaluation is strict-whitelist. The live file keeps loose
+  # legacy evaluation, with the matched entry redacted.
+  def test_rule_draft_strict_live_loose_redacted
+    File.write(File.join(@tmpdir, "config.yaml"),
+               "DOMAIN,example.com # password: syntheticsecret123\n")
+    evil_provider = { "id" => "p1", "name" => "Evil", "type" => "file",
+                      "behavior" => "classical", "format" => "text",
+                      "path" => "./config.yaml", "extra" => {},
+                      "_raw" => nil }
+    snapshot = OpenclashRulesStudio::FileEditor.new(@rules_path, @filters_path).load
+    draft = snapshot.to_draft
+    draft["providers"] = [evil_provider]
+    draft["rules"] = [
+      { "id" => "r1", "enabled" => true, "type" => "RULE-SET",
+        "payload" => "Evil", "target" => "Proxy", "options" => [] },
+      { "id" => "r2", "enabled" => true, "type" => "DOMAIN-SUFFIX",
+        "payload" => "example.com", "target" => "Fallback", "options" => [] }
+    ]
+    @store.save(draft, snapshot.digest)
+
+    result = @application.test_rule({ "input" => "example.com" })
+    assert_equal "draft", result["source"]
+    assert_equal "Fallback", result["matched"]["target"]
+    assert_equal ["rule provider file path is not allowed"],
+                 result["preceding_unknowns"].map { |u| u["reason"] }
+    refute_includes JSON.generate(result), "syntheticsecret123"
+
+    # Live: same provider in the rules file, no draft. Legacy
+    # path still evaluates, secret never returns verbatim.
+    @store.discard(@store.read["revision"])
+    assert_nil @store.read
+    File.write(@rules_path, <<~YAML)
+      rule-providers:
+        Evil:
+          type: file
+          behavior: classical
+          format: text
+          path: ./config.yaml
+      rules:
+        - RULE-SET,Evil,Proxy
+        - MATCH,Fallback
+    YAML
+    result = @application.test_rule({ "input" => "example.com" })
+    assert_equal "live", result["source"]
+    assert_equal "Proxy", result["matched"]["target"]
+    assert_includes result["matched"]["provider_entry"], "[REDACTED]"
+    refute_includes JSON.generate(result), "syntheticsecret123"
   end
 
   def test_draft_import_saves_draft_without_touching_live
@@ -691,6 +764,7 @@ class ApplicationFeaturesTest < Minitest::Test
     http = Object.new
     http.define_singleton_method(:read_timeout=) do |value|
       captured[:read_timeout] = value
+      (captured[:read_timeouts] ||= []) << value
     end
     http.define_singleton_method(:request) do |request, &block|
       captured[:request] = request
@@ -707,7 +781,7 @@ class ApplicationFeaturesTest < Minitest::Test
     release = { "tag_name" => "v99.0.0", "body" => "notes", "assets" => [] }
     json = JSON.generate(release)
     captured = {}
-    @application.define_singleton_method(:proxy_latest_release_json) { nil }
+    @application.define_singleton_method(:proxy_latest_release_json) { |_deadline = nil| nil }
     Net::HTTP.stub(:start,
                    stub_direct_release_fetch(200, [json[0, 10], json[10..-1]],
                                              captured)) do
@@ -725,7 +799,7 @@ class ApplicationFeaturesTest < Minitest::Test
     cap = OpenclashRulesStudio::Application::MAX_RELEASE_JSON_BYTES
     assert_equal 1024 * 1024, cap
     chunks = ["x" * (cap / 2), "x" * (cap / 2), "x"]
-    @application.define_singleton_method(:proxy_latest_release_json) { nil }
+    @application.define_singleton_method(:proxy_latest_release_json) { |_deadline = nil| nil }
     Net::HTTP.stub(:start, stub_direct_release_fetch(200, chunks)) do
       error = assert_raises(
         OpenclashRulesStudio::Application::ReleaseFetchLimit
@@ -744,11 +818,13 @@ class ApplicationFeaturesTest < Minitest::Test
   end
 
   def test_check_update_direct_fetch_deadline_bounds_slow_trickle
-    times = [0.0, 0.0, 100.0]
+    # monotonic calls: deadline, remaining, pre-request shrink,
+    # then the shrink after the first chunk jumps past it.
+    times = [0.0, 0.0, 0.0, 100.0]
     @application.define_singleton_method(:monotonic_now) do
       times.length > 1 ? times.shift : times.first
     end
-    @application.define_singleton_method(:proxy_latest_release_json) { nil }
+    @application.define_singleton_method(:proxy_latest_release_json) { |_deadline = nil| nil }
     Net::HTTP.stub(:start,
                    stub_direct_release_fetch(200, ["{}", "{}", "{}"])) do
       error = assert_raises(
@@ -762,7 +838,7 @@ class ApplicationFeaturesTest < Minitest::Test
     cap = OpenclashRulesStudio::Application::MAX_RELEASE_JSON_BYTES
     release = { "tag_name" => "v99.0.0", "body" => "via proxy",
                 "assets" => [] }
-    @application.define_singleton_method(:proxy_latest_release_json) do
+    @application.define_singleton_method(:proxy_latest_release_json) do |_deadline = nil|
       [200, JSON.generate(release)]
     end
     Net::HTTP.stub(:start,
@@ -771,6 +847,169 @@ class ApplicationFeaturesTest < Minitest::Test
       assert_equal "update_available", result["status"]
       assert_equal "via proxy", result["notes"]
     end
+  end
+
+  # Trickle bound: read_timeout is re-shrunk to the remaining
+  # deadline after every chunk (10 -> 7 -> 4 -> 1), so a chunk
+  # arriving just before the deadline cannot arm the next read
+  # with a fresh full timeout. The proxy fallback receives the
+  # same deadline, not a new budget.
+  def test_check_update_read_timeout_shrinks_each_chunk
+    # monotonic calls: deadline, remaining, pre-request shrink,
+    # then one shrink per chunk.
+    times = [0.0, 0.0, 0.0, 3.0, 6.0, 9.0, 10.5]
+    @application.define_singleton_method(:monotonic_now) do
+      times.length > 1 ? times.shift : times.first
+    end
+    captured = {}
+    proxy_deadline = nil
+    @application.define_singleton_method(:proxy_latest_release_json) do |deadline = nil|
+      proxy_deadline = deadline
+      nil
+    end
+    Net::HTTP.stub(:start,
+                   stub_direct_release_fetch(200, ["{}", "{}", "{}", "{}"],
+                                             captured)) do
+      error = assert_raises(
+        OpenclashRulesStudio::Application::ReleaseFetchLimit
+      ) { @application.fetch_latest_release_json }
+      assert_includes error.message, "deadline"
+    end
+    assert_equal [10.0, 7.0, 4.0, 1.0], captured[:read_timeouts]
+    assert_equal 10.0, proxy_deadline
+  end
+
+  # Header trickle: real Net::HTTP reads status/headers inside
+  # http.request, before the block, and readuntil re-arms the
+  # full read_timeout per byte -- a 0.1s/byte header drip
+  # against a 0.6s budget would run ~7s (the whole header) if
+  # only read_timeout bounded it. The worker-thread deadline
+  # must cut it at the budget, close the socket (the server
+  # sees the disconnect and its thread ends), and leak no
+  # thread.
+  def test_check_update_direct_fetch_deadline_bounds_header_drip
+    server = TCPServer.new("127.0.0.1", 0)
+    port = server.addr[1]
+    server_thread = Thread.new do
+      client = server.accept
+      begin
+        while (line = client.gets) && line != "\r\n"
+        end
+        headers = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n" \
+                  "X-Pad: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n\r\n{}"
+        headers.each_char do |char|
+          client.write(char)
+          sleep 0.1
+        end
+      rescue IOError, Errno::EPIPE, Errno::ECONNRESET
+        # Client socket closed at the deadline: expected.
+      ensure
+        client.close rescue nil
+      end
+    end
+    threads_before = Thread.list
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    begin
+      error = assert_raises(
+        OpenclashRulesStudio::Application::ReleaseFetchLimit
+      ) do
+        @application.send(
+          :direct_release_fetch, started + 0.6,
+          host: "127.0.0.1", port: port, use_ssl: false, path: "/latest"
+        )
+      end
+      elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+      assert_includes error.message, "deadline"
+      # Cut at the 0.6s budget (plus bounded cleanup), nowhere
+      # near the ~7s the drip would otherwise take.
+      assert_operator elapsed, :>=, 0.5
+      assert_operator elapsed, :<, 2.5
+      # Socket really closed: the dripping server thread ends
+      # on EPIPE/reset instead of dripping to completion.
+      refute_nil server_thread.join(3), "server saw the disconnect"
+      # Net::HTTP's open_timeout spawns the shared Timeout
+      # stdlib watchdog thread, which sleeps forever by design;
+      # it is not our worker.
+      leaked = (Thread.list - threads_before).select do |thread|
+        thread.alive? && thread.name != "Timeout stdlib thread"
+      end
+      assert_empty leaked, "no worker thread leaked"
+    ensure
+      server.close rescue nil
+      server_thread.kill
+      server_thread.join(1)
+    end
+  end
+
+  # Deadline backstop: a worker stuck where finishing the
+  # connection cannot reach it (here a request that simply
+  # sleeps, with no started?/finish to close) is killed after
+  # the bounded cleanup grace, so the caller still returns
+  # promptly and no thread leaks.
+  def test_check_update_direct_fetch_kills_stuck_worker
+    http = Object.new
+    http.define_singleton_method(:read_timeout=) { |_value| }
+    http.define_singleton_method(:request) { |_request, &_block| sleep 30 }
+    fake_start = lambda do |*_args, **_kwargs, &block|
+      block.call(http)
+    end
+    threads_before = Thread.list
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    Net::HTTP.stub(:start, fake_start) do
+      error = assert_raises(
+        OpenclashRulesStudio::Application::ReleaseFetchLimit
+      ) do
+        @application.send(:direct_release_fetch, started + 0.3)
+      end
+      assert_includes error.message, "deadline"
+    end
+    elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+    # 0.3 budget + 0.5 finish grace, then kill: well under the
+    # 30s the worker would have slept.
+    assert_operator elapsed, :<, 2.5
+    leaked = (Thread.list - threads_before).select do |thread|
+      thread.alive? && thread.name != "Timeout stdlib thread"
+    end
+    assert_empty leaked, "stuck worker was killed, not leaked"
+  end
+
+  # Combined budget: the proxy route gets only the time left
+  # until the shared deadline as curl --max-time/--connect-
+  # timeout and as the command kill timer; an expired deadline
+  # never starts curl.
+  def test_check_update_proxy_uses_remaining_deadline_only
+    @application.define_singleton_method(:monotonic_now) { 7.0 }
+    mihomo = @application.instance_variable_get(:@mihomo)
+    mihomo.define_singleton_method(:config_paths) { [] }
+    captured = {}
+    status = Struct.new(:success?).new(true)
+    result = Struct.new(:output, :status).new("{}\n200", status)
+    runner = lambda do |*args, timeout:|
+      captured[:args] = args
+      captured[:timeout] = timeout
+      result
+    end
+    OpenclashRulesStudio::ControllerConfig.stub(
+      :proxy_candidates, [["http", 7890]]
+    ) do
+      OpenclashRulesStudio::Runtime.stub(:command_capture, runner) do
+        code, body = @application.send(:proxy_latest_release_json, 10.0)
+        assert_equal 200, code
+        assert_equal "{}", body
+      end
+    end
+    args = captured[:args]
+    assert_in_delta 3.0, args[args.index("--max-time") + 1].to_f, 0.001
+    assert_in_delta 3.0, args[args.index("--connect-timeout") + 1].to_f, 0.001
+    assert_in_delta 3.0, captured[:timeout], 0.001
+
+    called = false
+    OpenclashRulesStudio::Runtime.stub(
+      :command_capture, ->(*_args, timeout:) { called = true }
+    ) do
+      assert_nil @application.send(:proxy_latest_release_json, 6.9)
+    end
+    assert_equal false, called
   end
 
   private

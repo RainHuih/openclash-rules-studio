@@ -138,6 +138,11 @@ module OpenclashRulesStudio
         if loaded[:error]
           skipped += 1
           truncated ||= !!loaded[:truncated]
+          # A file that was read and then rejected (bad YAML,
+          # invalid UTF-8, no payload list) still cost its bytes:
+          # charge them, or 256 bad 16 MiB files read for free
+          # against the total budget. Unread refusals report 0.
+          remaining_bytes -= loaded[:bytes].to_i
           next
         end
         remaining_bytes -= loaded[:bytes].to_i

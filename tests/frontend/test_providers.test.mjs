@@ -525,10 +525,12 @@ test("M-F5: refresh gate enables only applied-unchanged providers", async () => 
     { enabled: true, reason: "live", hint: "" }
   );
   // Dialog round-trip noise does not gate: format default,
-  // empty payload/extra, numeric interval, trimmed fields.
+  // empty payload/extra, numeric interval. (The dialog trims
+  // url/proxy on save, so a padded value only arrives via
+  // import/live YAML and is a different definition -- it
+  // gates; see the signature-collision test below.)
   assert.equal(providerRefreshState(provider({
-    format: "yaml", payload: [], interval: "86400",
-    url: " https://example.com/rules.yaml "
+    format: "yaml", payload: [], interval: "86400"
   }), baseline).enabled, true);
   // Draft-new provider: not in live.
   const added = providerRefreshState(
@@ -641,9 +643,200 @@ test("M-F5: workspace gates per provider; app captures live baseline", async () 
     ),
     "utf8"
   );
-  // Baseline captured only when the load is the live config.
-  assert.match(app, /liveProviderBaseline = state\.revision === null/);
-  assert.match(app, /liveProviderSignatures\(state\.draft\.providers\)/);
+  // Baseline captured only when the load is the live config, and
+  // BEFORE dispatching draft-loaded (dispatch renders
+  // synchronously; capturing after left the first frame gated
+  // against the stale/null baseline until a later render).
+  assert.match(app, /liveProviderBaseline = loadedRevision === null/);
+  assert.match(app, /liveProviderSignatures\(data\.draft\?\.providers\)/);
+  const loadBody = app.slice(app.indexOf("async function load()"));
+  assert.ok(
+    loadBody.indexOf("liveProviderBaseline =") <
+      loadBody.indexOf('type: "draft-loaded"'),
+    "baseline captured before the draft-loaded render"
+  );
   // Delegated clicks are gated too, not just the button.
   assert.match(app, /providerRefreshState\(\s*draftProvider, liveProviderBaseline\s*\)/);
+});
+
+test("refresh gate: whitespace-padded name does not match live", async () => {
+  const { liveProviderSignatures, providerRefreshState, providerSignature } =
+    await import(
+      "../../package/luci-app-openclash-rules-studio/root/www/luci-static/resources/openclash-rules-studio/providers.js"
+    );
+  const baseline = liveProviderSignatures([provider()]);
+  // The refresh request sends the draft name verbatim, so a
+  // leading-space name is a different provider and must gate --
+  // trim normalization used to enable it against the live entry.
+  for (const name of [" Example", "Example ", " Example "]) {
+    const gate = providerRefreshState(provider({ name }), baseline);
+    assert.equal(gate.enabled, false, JSON.stringify(name));
+  }
+  assert.notEqual(
+    providerSignature(provider({ name: " Example" })),
+    providerSignature(provider())
+  );
+  // A live provider whose name genuinely carries the space, with
+  // an identical draft copy, still refreshes (exact match).
+  const spacedBaseline = liveProviderSignatures([
+    provider({ name: " Example" })
+  ]);
+  assert.equal(
+    providerRefreshState(provider({ name: " Example" }), spacedBaseline)
+      .enabled,
+    true
+  );
+});
+
+test("refresh gate: sparse live fields match dialog empties after save", async () => {
+  const { liveProviderSignatures, providerRefreshState } = await import(
+    "../../package/luci-app-openclash-rules-studio/root/www/luci-static/resources/openclash-rules-studio/providers.js"
+  );
+  // Live provider parsed sparse: no interval/proxy keys at all.
+  const sparse = provider();
+  delete sparse.interval;
+  delete sparse.proxy;
+  const baseline = liveProviderSignatures([sparse]);
+  // Saving it untouched through the dialog writes the explicit
+  // empties interval 0 / proxy "" -- same definition, must stay
+  // enabled instead of false-disabling.
+  assert.equal(
+    providerRefreshState(
+      provider({ interval: 0, proxy: "" }), baseline
+    ).enabled,
+    true
+  );
+  assert.equal(
+    providerRefreshState(
+      provider({ interval: "0", proxy: "  " }), baseline
+    ).enabled,
+    true
+  );
+  // Real values still gate against the sparse live definition.
+  assert.equal(
+    providerRefreshState(provider({ interval: 3600, proxy: "" }), baseline)
+      .enabled,
+    false
+  );
+  assert.equal(
+    providerRefreshState(
+      provider({ interval: 0, proxy: "DIRECT" }), baseline
+    ).enabled,
+    false
+  );
+  // And the reverse: explicit live interval/proxy vs a draft that
+  // dropped them is a change, not a match.
+  const explicitBaseline = liveProviderSignatures([provider()]);
+  const dropped = provider();
+  delete dropped.interval;
+  delete dropped.proxy;
+  assert.equal(
+    providerRefreshState(dropped, explicitBaseline).enabled, false
+  );
+});
+
+test("refresh gate: signature has no trim/NaN/non-finite collisions", async () => {
+  const { liveProviderSignatures, providerRefreshState, providerSignature } =
+    await import(
+      "../../package/luci-app-openclash-rules-studio/root/www/luci-static/resources/openclash-rules-studio/providers.js"
+    );
+  const sig = (overrides) => providerSignature(provider(overrides));
+  const baseline = liveProviderSignatures([provider()]);
+  const gates = (overrides, base = baseline) =>
+    providerRefreshState(provider(overrides), base).enabled === false;
+
+  // interval junk strings: both used to coerce to NaN -> JSON
+  // null and collide with each other (and with a null interval).
+  assert.notEqual(sig({ interval: "junkA" }), sig({ interval: "junkB" }));
+  assert.notEqual(sig({ interval: "junkA" }), sig({ interval: null }));
+  const junkBaseline = liveProviderSignatures([
+    provider({ interval: "junkA" })
+  ]);
+  assert.equal(gates({ interval: "junkB" }, junkBaseline), true);
+  assert.equal(gates({ interval: "junkA" }, junkBaseline), false);
+  // Other non-numeric intervals keep their type: no coercion
+  // collisions with numbers or with the sparse empties.
+  assert.notEqual(sig({ interval: true }), sig({ interval: 1 }));
+  assert.notEqual(sig({ interval: [] }), sig({ interval: 0 }));
+  assert.notEqual(sig({ interval: [86400] }), sig({ interval: 86400 }));
+  assert.notEqual(sig({ interval: " 86400" }), sig({ interval: 86400 }));
+  assert.notEqual(sig({ interval: "0x15180" }), sig({ interval: 86400 }));
+  // Valid numerics still normalize (dialog/YAML round-trip).
+  assert.equal(sig({ interval: "86400" }), sig({ interval: 86400 }));
+  assert.equal(sig({ interval: "86400.0" }), sig({ interval: 86400 }));
+
+  // proxy/url/path are raw: padding is a different definition.
+  for (const overrides of [
+    { proxy: " DIRECT " },
+    { proxy: "DIRECT " },
+    { url: " https://example.com/rules.yaml " },
+    { path: " ./rule_provider/example.yaml " }
+  ]) {
+    assert.equal(gates(overrides), true, JSON.stringify(overrides));
+  }
+  assert.notEqual(sig({ proxy: " Group " }), sig({ proxy: "Group" }));
+  // An identical padded live/draft pair still refreshes.
+  const paddedBaseline = liveProviderSignatures([
+    provider({ proxy: " Group " })
+  ]);
+  assert.equal(gates({ proxy: " Group " }, paddedBaseline), false);
+  assert.equal(gates({ proxy: "Group" }, paddedBaseline), true);
+
+  // Non-finite numbers encode distinctly, in extra and at the
+  // top level, and distinct from null and from their string
+  // spellings.
+  const extraSigs = [
+    sig({ extra: { a: NaN } }),
+    sig({ extra: { a: Infinity } }),
+    sig({ extra: { a: -Infinity } }),
+    sig({ extra: { a: null } }),
+    sig({ extra: { a: "NaN" } }),
+    sig({ extra: { a: [NaN] } }),
+    sig({ extra: { a: [null] } }),
+    sig({ extra: { a: -0 } }),
+    sig({ extra: { a: 0 } })
+  ];
+  assert.equal(new Set(extraSigs).size, extraSigs.length);
+  assert.notEqual(sig({ interval: NaN }), sig({ interval: Infinity }));
+  assert.notEqual(sig({ interval: Infinity }), sig({ interval: "Infinity" }));
+  assert.notEqual(sig({ interval: "1e999" }), sig({ interval: Infinity }));
+  assert.notEqual(sig({ interval: "1e999" }), sig({ interval: "2e999" }));
+  const nanBaseline = liveProviderSignatures([
+    provider({ extra: { a: NaN } })
+  ]);
+  assert.equal(gates({ extra: { a: Infinity } }, nanBaseline), true);
+  assert.equal(gates({ extra: { a: NaN } }, nanBaseline), false);
+
+  // Sparse normalization is preserved: interval
+  // missing/null/""/0/"0" and empty url/path/proxy all drop.
+  const sparse = provider();
+  delete sparse.interval;
+  delete sparse.proxy;
+  delete sparse.url;
+  const sparseBaseline = liveProviderSignatures([sparse]);
+  for (const interval of [undefined, null, "", 0, "0", "0.0", -0]) {
+    assert.equal(
+      providerRefreshState(
+        { ...sparse, interval, proxy: "", url: "" }, sparseBaseline
+      ).enabled,
+      true,
+      `interval ${JSON.stringify(interval)}`
+    );
+  }
+  // Whitespace-only proxy/url/path still count as empty (the
+  // prior sparse case), even though padded values do not trim.
+  assert.equal(
+    providerRefreshState(
+      { ...sparse, interval: 0, proxy: "  ", url: " ", path: "  " },
+      sparseBaseline
+    ).enabled,
+    true
+  );
+  // A real interval still gates against the sparse baseline.
+  assert.equal(
+    providerRefreshState(
+      { ...sparse, interval: "junkA" }, sparseBaseline
+    ).enabled,
+    false
+  );
 });

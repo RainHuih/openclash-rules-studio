@@ -203,6 +203,20 @@ class FakeElement {
     this.value = "";
     this.focused = false;
     this._text = "";
+    this.classList = {
+      add: (...names) => {
+        const set = new Set(this.className.split(/\s+/).filter(Boolean));
+        names.forEach((name) => set.add(name));
+        this.className = [...set].join(" ");
+      },
+      toggle: (name, force) => {
+        const set = new Set(this.className.split(/\s+/).filter(Boolean));
+        if (force === undefined ? !set.has(name) : force) set.add(name);
+        else set.delete(name);
+        this.className = [...set].join(" ");
+      },
+      contains: (name) => this.className.split(/\s+/).includes(name)
+    };
   }
   set textContent(value) { this._text = String(value); this.children = []; }
   get textContent() {
@@ -420,4 +434,251 @@ test("M-F3: app wires the gate into queryChanged and runTesterTest", async () =>
   );
   // A newer test is no longer blocked by an in-flight one.
   assert.doesNotMatch(app, /if \(testerView\.testing \|\| editLocked\(\)\) return;/);
+});
+
+test("provider search freshness trims input and results query alike", async () => {
+  const { isProviderSearchFresh, renderTesterWorkspace } = await import(
+    "../../package/luci-app-openclash-rules-studio/root/www/luci-static/resources/openclash-rules-studio/tester.js"
+  );
+  // Backend searches the trimmed query and results are recorded
+  // under it; padded input must still match its own results.
+  assert.equal(isProviderSearchFresh(" example.com ", "example.com"), true);
+  assert.equal(isProviderSearchFresh("example.com", " example.com "), true);
+  assert.equal(isProviderSearchFresh(" example.com ", "other.com"), false);
+  assert.equal(isProviderSearchFresh("   ", ""), false);
+  assert.equal(isProviderSearchFresh("", "example.com"), false);
+  // Rendered: padded query shows the provider-entry section.
+  const previousDocument = globalThis.document;
+  globalThis.document = { createElement: (tag) => new FakeElement(tag) };
+  try {
+    const root = renderTesterWorkspace(
+      {
+        query: " example.com ",
+        rules: fuzzyRules,
+        testing: false,
+        result: null,
+        error: null,
+        providerResults: [{ provider: "ads", entry: "+.example.com" }],
+        providerResultsQuery: "example.com"
+      },
+      { queryChanged() {}, test() {} }
+    );
+    assert.ok(
+      root.querySelector("[data-provider-entry-results]"),
+      "padded input shows its provider results"
+    );
+  } finally {
+    globalThis.document = previousDocument;
+  }
+});
+
+test("draft change marks hit-test result stale; banner renders", async () => {
+  const {
+    createHitTestGate, markTesterResultStale, renderTesterWorkspace
+  } = await import(
+    "../../package/luci-app-openclash-rules-studio/root/www/luci-static/resources/openclash-rules-studio/tester.js"
+  );
+  const result = normalizeTestResult({
+    input: { host: "www.example.com", kind: "domain", port: null },
+    source: "draft",
+    matched: {
+      index: 1, type: "DOMAIN-SUFFIX", payload: "example.com",
+      target: "Proxy", text: "DOMAIN-SUFFIX,example.com,Proxy"
+    },
+    total_rules: 1
+  });
+  const view = { query: "www.example.com", result, error: null };
+  const stale = markTesterResultStale(view);
+  assert.equal(stale.resultStale, true);
+  assert.equal(stale.result, result);
+  // Idempotent, and no result/error means nothing to mark.
+  assert.equal(markTesterResultStale(stale), stale);
+  const empty = { query: "", result: null, error: null };
+  assert.equal(markTesterResultStale(empty), empty);
+  assert.equal(
+    markTesterResultStale({ result: null, error: "boom" }).resultStale,
+    true
+  );
+  // In-flight test invalidated by a draft change must not land,
+  // but still owns (and clears) the testing flag.
+  const gate = createHitTestGate();
+  const seq = gate.begin("www.example.com");
+  gate.invalidate();
+  assert.equal(gate.isCurrent(seq), false);
+  assert.equal(gate.isLatest(seq), true);
+
+  const previousDocument = globalThis.document;
+  globalThis.document = { createElement: (tag) => new FakeElement(tag) };
+  try {
+    const handlers = { queryChanged() {}, test() {} };
+    const staleRoot = renderTesterWorkspace(
+      { ...stale, rules: fuzzyRules, testing: false }, handlers
+    );
+    const banner = staleRoot.querySelector("[data-tester-result-stale]");
+    assert.ok(banner, "stale banner shown");
+    assert.match(banner.textContent, /Rules changed since this test/);
+    assert.ok(
+      staleRoot.querySelector("[data-test-result]")
+        .classList.contains("is-stale")
+    );
+    // Fresh result: no banner.
+    const freshRoot = renderTesterWorkspace(
+      { ...view, rules: fuzzyRules, testing: false }, handlers
+    );
+    assert.equal(freshRoot.querySelector("[data-tester-result-stale]"), null);
+  } finally {
+    globalThis.document = previousDocument;
+  }
+  // App wiring: any draft change invalidates + marks stale; a new
+  // test clears the flag.
+  const { readFileSync } = await import("node:fs");
+  const app = readFileSync(
+    new URL(
+      "../../package/luci-app-openclash-rules-studio/root/www/luci-static/resources/openclash-rules-studio/app.js",
+      import.meta.url
+    ),
+    "utf8"
+  );
+  assert.match(app, /testerGate\.invalidate\(\);\s*testerView = markTesterResultStale\(testerView\);/);
+  assert.match(app, /result: null, error: null, resultStale: false/);
+});
+
+test("draft change clears provider search results; in-flight cannot land", async () => {
+  const { clearProviderSearchResults, isProviderSearchFresh } = await import(
+    "../../package/luci-app-openclash-rules-studio/root/www/luci-static/resources/openclash-rules-studio/tester.js"
+  );
+  const view = {
+    query: "example.com", result: { matched: null }, error: null,
+    providerResults: [{ provider: "ads", entry: "+.example.com" }],
+    providerResultsQuery: "example.com",
+    providerSearchError: "boom"
+  };
+  const cleared = clearProviderSearchResults(view);
+  assert.deepEqual(cleared.providerResults, []);
+  assert.equal(cleared.providerResultsQuery, "");
+  assert.equal(cleared.providerSearchError, null);
+  // The query and the exact hit-test result are untouched (the
+  // latter is marked stale separately, not cleared).
+  assert.equal(cleared.query, "example.com");
+  assert.equal(cleared.result, view.result);
+  // Nothing left to show as fresh under the current query.
+  assert.equal(
+    isProviderSearchFresh(cleared.query, cleared.providerResultsQuery),
+    false
+  );
+  // Idempotent / already-empty returns the same view.
+  assert.equal(clearProviderSearchResults(cleared), cleared);
+  const empty = {
+    providerResults: [], providerResultsQuery: "",
+    providerSearchError: null
+  };
+  assert.equal(clearProviderSearchResults(empty), empty);
+  // An error-only view (failed search, no results) also clears.
+  const errorOnly = {
+    providerResults: [], providerResultsQuery: "example.com",
+    providerSearchError: "boom"
+  };
+  assert.equal(clearProviderSearchResults(errorOnly).providerSearchError, null);
+
+  // App wiring: inside dispatch's draft-change block, alongside
+  // the hit-test invalidation, the provider search sequence is
+  // bumped (an in-flight response then fails its
+  // seq !== providerSearchSeq check and never lands), the
+  // pending debounce is cancelled, and shown results clear --
+  // all before the render that follows.
+  const { readFileSync } = await import("node:fs");
+  const app = readFileSync(
+    new URL(
+      "../../package/luci-app-openclash-rules-studio/root/www/luci-static/resources/openclash-rules-studio/app.js",
+      import.meta.url
+    ),
+    "utf8"
+  );
+  const dispatch = app.slice(
+    app.indexOf("function dispatch(action)"),
+    app.indexOf("function scheduleAutosave")
+  );
+  assert.match(
+    dispatch,
+    /testerGate\.invalidate\(\);\s*testerView = markTesterResultStale\(testerView\);/
+  );
+  assert.match(
+    dispatch,
+    /providerSearchSeq \+= 1;\s*clearTimeout\(providerSearchTimer\);\s*providerSearchTimer = null;\s*testerView = clearProviderSearchResults\(testerView\);/
+  );
+  // The invalidation is inside the draft-changed branch, not
+  // unconditional (typing alone must not clear results).
+  const draftBranch = dispatch.indexOf("if (state.draft !== draftBefore)");
+  assert.ok(draftBranch >= 0);
+  assert.ok(dispatch.indexOf("providerSearchSeq += 1") > draftBranch);
+  // And the landing guard the bump relies on is still there.
+  assert.match(app, /seq !== providerSearchSeq \|\|/);
+  assert.match(app, /if \(superseded\(\)\) return;/);
+});
+
+test("provider search saves the dirty draft before querying it", async () => {
+  // Residual: the 250ms search debounce beats the 800ms autosave
+  // debounce, so a search typed right after an edit used to query
+  // the previous saved draft (the backend reads draft_store) and
+  // land as current; the later draft-saved dispatch does not
+  // clear results. Like the exact hit test, the search must save
+  // first -- and save until clean, since an autosave already in
+  // flight may predate the latest edits.
+  const { readFileSync } = await import("node:fs");
+  const app = readFileSync(
+    new URL(
+      "../../package/luci-app-openclash-rules-studio/root/www/luci-static/resources/openclash-rules-studio/app.js",
+      import.meta.url
+    ),
+    "utf8"
+  );
+  const search = app.slice(
+    app.indexOf("function scheduleProviderSearch"),
+    app.indexOf("function handleContentClick")
+  );
+  assert.ok(search.length > 0);
+  // Debounce unchanged: typing stays responsive, the save happens
+  // inside the debounced callback, not per keystroke.
+  assert.match(search, /\}, 250\);/);
+  const autosave = app.slice(
+    app.indexOf("function scheduleAutosave"),
+    app.indexOf("function resumeAutosaveIfDirty")
+  );
+  assert.match(autosave, /\}, 800\);/);
+  // Sequence is claimed at schedule time, before the timer, so a
+  // newer keystroke supersedes a search still awaiting its save.
+  const claim = search.indexOf("const seq = ++providerSearchSeq;");
+  const timer = search.indexOf("providerSearchTimer = setTimeout");
+  assert.ok(claim >= 0 && timer > claim);
+  assert.equal((search.match(/\+\+providerSearchSeq/g) || []).length, 1);
+  // Save (until clean) strictly before the provider-search
+  // request, both inside the same try so a save failure lands as
+  // the local search error and never queries the stale draft.
+  const tryAt = search.indexOf("try {");
+  const save = search.indexOf("await saveDraft();");
+  const saveLoop = search.indexOf(
+    "while (state.dirty && !state.loading && !superseded())"
+  );
+  const request = search.indexOf('"provider-search", { query: trimmed }');
+  const catchAt = search.indexOf("} catch (error) {");
+  assert.ok(tryAt >= 0 && save > tryAt);
+  assert.ok(saveLoop > save && request > saveLoop);
+  assert.ok(catchAt > request);
+  const catchBody = search.slice(catchAt);
+  assert.match(catchBody, /providerResults: \[\]/);
+  assert.match(catchBody, /providerSearchError: describeError\(error\)/);
+  // Superseded checks guard every landing point: before issuing
+  // the request (edit/typing during the save), after the response,
+  // and in the error path. The query comparison is trimmed, like
+  // the freshness gate, so trailing-space typing keeps its search.
+  assert.match(
+    search,
+    /String\(testerView\.query \|\| ""\)\.trim\(\) !== trimmed/
+  );
+  assert.ok(
+    (search.match(/if \((?:state\.loading \|\| )?superseded\(\)\) return;/g) || [])
+      .length >= 3
+  );
+  const beforeRequest = search.lastIndexOf("superseded()) return;", request);
+  assert.ok(beforeRequest > saveLoop && beforeRequest < request);
 });

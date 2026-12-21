@@ -1,4 +1,4 @@
-import { t, tn } from "./i18n.js?v=0.1.1-r23.2";
+import { t, tn } from "./i18n.js?v=0.1.1-r23.5";
 
 export const RULE_COLUMNS = Object.freeze(["#", "On", "Type", "Match", "Target", "Actions"]);
 export const RULE_TYPES = Object.freeze([
@@ -930,34 +930,51 @@ export function createDragRenderGate() {
 
 // How far past the list a pointer may stray before the drop counts
 // as "outside" and cancels instead of clamping to the first/last
-// slot. Horizontal stray is the touch cancel affordance (drag
-// sideways off the list and release); the larger vertical margin
-// keeps edge auto-scroll usable while still cancelling a release
-// far above the first row or below the last.
-export const DRAG_CANCEL_MARGIN_X_PX = 64;
-export const DRAG_CANCEL_MARGIN_Y_PX = 96;
+// slot. The margins are deliberately small and reachable: the
+// handle sits at the far left of a (on touch, full-width) list, so
+// a large sideways margin puts the cancel boundary off-screen,
+// while cancelling on horizontal *travel* from the grab point
+// falsely cancels a desktop drop whose pointer merely drifted
+// right across the row. Cancel is therefore purely positional --
+// outside the list bounds on any side -- plus an explicit
+// on-screen cancel zone shown while dragging (see wireRuleDrag),
+// so touch always has a reachable target. The larger vertical
+// margin keeps edge auto-scroll usable while still cancelling a
+// release far above the first row or below the last.
+export const DRAG_CANCEL_MARGIN_X_PX = 16;
+export const DRAG_CANCEL_MARGIN_Y_PX = 64;
+// The sideways cancel boundary never sits closer than this to the
+// viewport edge: on a full-width list the raw margin would push it
+// off-screen (or into the OS edge-gesture strip), making the
+// leftward cancel unreachable from the far-left handle.
+export const DRAG_CANCEL_VIEWPORT_INSET_PX = 12;
 
 // Drop zone in client coordinates for a list rect plus the first
 // and last row offsets within it. A pointer outside the zone
-// cancels the drag on release (no clamped commit).
-export function dropZoneFor(listRect, firstRowTop, lastRowBottom) {
+// cancels the drag on release (no clamped commit). viewportWidth
+// (window.innerWidth) clamps the sideways boundaries inside the
+// reachable screen area; omit it for the raw margins.
+export function dropZoneFor(listRect, firstRowTop, lastRowBottom, viewportWidth) {
+  let left = listRect.left - DRAG_CANCEL_MARGIN_X_PX;
+  let right = listRect.right + DRAG_CANCEL_MARGIN_X_PX;
+  if (Number.isFinite(viewportWidth) && viewportWidth > 0) {
+    left = Math.max(left, DRAG_CANCEL_VIEWPORT_INSET_PX);
+    right = Math.min(
+      right, viewportWidth - DRAG_CANCEL_VIEWPORT_INSET_PX
+    );
+    // A viewport too narrow for the inset keeps the raw margins
+    // rather than inverting the zone.
+    if (left >= right) {
+      left = listRect.left - DRAG_CANCEL_MARGIN_X_PX;
+      right = listRect.right + DRAG_CANCEL_MARGIN_X_PX;
+    }
+  }
   return {
-    left: listRect.left - DRAG_CANCEL_MARGIN_X_PX,
-    right: listRect.right + DRAG_CANCEL_MARGIN_X_PX,
+    left,
+    right,
     top: listRect.top + firstRowTop - DRAG_CANCEL_MARGIN_Y_PX,
     bottom: listRect.top + lastRowBottom + DRAG_CANCEL_MARGIN_Y_PX
   };
-}
-
-// Horizontal travel from the grab point that also cancels. On a
-// narrow screen the list spans the full width, so "far outside
-// the list" sideways is off-screen and unreachable; a long
-// sideways drag is the touch cancel gesture there.
-export const DRAG_CANCEL_OFFSET_X_PX = 140;
-
-export function isDragCancelOffset(deltaX) {
-  return Number.isFinite(deltaX) &&
-    Math.abs(deltaX) > DRAG_CANCEL_OFFSET_X_PX;
 }
 
 export function isOutsideDropZone(clientX, clientY, zone) {
@@ -968,6 +985,70 @@ export function isOutsideDropZone(clientX, clientY, zone) {
     clientY < zone.top || clientY > zone.bottom;
 }
 
+// Explicit cancel affordance: while a drag is active a fixed
+// "release here to cancel" pill is shown; releasing with the
+// pointer inside its rect cancels, wherever the list bounds are.
+export function isInDragCancelZone(clientX, clientY, rect) {
+  if (!rect || !Number.isFinite(clientX) || !Number.isFinite(clientY)) {
+    return false;
+  }
+  return clientX >= rect.left && clientX <= rect.right &&
+    clientY >= rect.top && clientY <= rect.bottom;
+}
+
+// Drag activation is by travel distance in any direction, so a
+// purely horizontal drag (the sideways cancel gesture) activates
+// and shows the cancel state instead of doing nothing.
+export function isDragActivated(deltaX, deltaY) {
+  return Number.isFinite(deltaX) && Number.isFinite(deltaY) &&
+    Math.hypot(deltaX, deltaY) >= DRAG_THRESHOLD_PX;
+}
+
+// Resolve a drop against the *current* draft, not the render-time
+// closure the drag started from: the draft can be replaced under
+// an active drag (async load/import landing while renders are
+// queued), and applying a slot computed against the old order to
+// the new draft would move the wrong rule and autosave it.
+// snapshotIds is the full ordered id list captured at pointerdown.
+// Any change to the ordered ids (rule added/removed/reordered, or
+// the dragged rule gone) aborts the drop; an unchanged order
+// recomputes the final index from the current rules. Returns
+// {status: "move", index} | {status: "noop"} | {status: "abort"}.
+export function resolveCurrentDrop(
+  snapshotIds, currentRules, draggedId, visibleIds, slot
+) {
+  if (!Array.isArray(snapshotIds) || !Array.isArray(currentRules)) {
+    return { status: "abort" };
+  }
+  const currentIds = currentRules.map((rule) => rule?.id);
+  if (currentIds.length !== snapshotIds.length ||
+      currentIds.some((id, index) => id !== snapshotIds[index]) ||
+      !currentIds.includes(draggedId)) {
+    return { status: "abort" };
+  }
+  const index = resolveDropIndex(currentRules, draggedId, visibleIds, slot);
+  return index === null ? { status: "noop" } : { status: "move", index };
+}
+
+// Notice to show when an active drag is cancelled. A notice that
+// arrived during the drag (its render was queued behind the gate,
+// e.g. an autosave error) has not been seen yet, so the cancel
+// message must not overwrite it: both are shown, at the arrived
+// notice's level. A notice already on screen at drag start, or
+// one cleared during the drag, leaves the plain cancel warning.
+export function resolveDragCancelNotice(
+  currentNotice, noticeAtDragStart, cancelMessage
+) {
+  if (currentNotice && currentNotice !== noticeAtDragStart &&
+      currentNotice.message) {
+    return {
+      ...currentNotice,
+      message: `${currentNotice.message} ${cancelMessage}`
+    };
+  }
+  return { level: "warning", message: cancelMessage };
+}
+
 function wireRuleDrag(list, state, handlers) {
   if (state.selectMode || state.editLocked ||
       typeof handlers.move !== "function") {
@@ -975,19 +1056,32 @@ function wireRuleDrag(list, state, handlers) {
   }
   let session = null;
 
+  // Rules as they are right now. The render-time `state` closure
+  // goes stale when the draft is replaced under an active drag
+  // (renders queue, state does not), so drop resolution reads the
+  // caller's current rules when it provides them.
+  const currentRules = () => {
+    const rules = handlers.currentRules?.();
+    return Array.isArray(rules) ? rules : state.draft.rules;
+  };
+
   // commit=true is a pointerup drop; anything else (Esc, pointer
-  // cancel, window blur, capture loss, release outside the list)
-  // cancels with no mutation. handlers.dragStart/dragEnd bracket
-  // the whole gesture (from pointerdown, so a re-render between
-  // press and the drag threshold cannot kill it either): the
-  // caller queues renders while dragging and flushes on dragEnd.
+  // cancel, window blur, capture loss, release outside the list
+  // or on the cancel zone, draft changed under the drag) cancels
+  // with no mutation. handlers.dragStart/dragEnd bracket the
+  // whole gesture (from pointerdown, so a re-render between press
+  // and the drag threshold cannot kill it either): the caller
+  // queues renders while dragging and flushes on dragEnd.
   // dragEnd(true) means an active drag was cancelled, so the
   // caller can tell the user the order did not change; a plain
-  // click on the handle (never active) reports no cancellation.
+  // click on the handle (never active) reports no cancellation,
+  // and neither does a no-op drop back onto the original slot.
   const finish = (commit) => {
     if (!session) return;
-    const { row, handle, indicator, id, visibleIds, slot, active, outside } =
-      session;
+    const {
+      row, handle, indicator, cancelZone, id, visibleIds,
+      snapshotIds, slot, active, outside
+    } = session;
     session = null;
     handle.removeEventListener("pointermove", onPointerMove);
     handle.removeEventListener("pointerup", onPointerUp);
@@ -1001,19 +1095,33 @@ function wireRuleDrag(list, state, handlers) {
     row.style.transform = "";
     list.classList.remove("rs-drag-active");
     indicator?.remove();
-    const dropped = Boolean(
-      commit && active && !outside && slot !== null && row.isConnected
-    );
-    if (dropped) {
-      const finalIndex = resolveDropIndex(
-        state.draft.rules, id, visibleIds, slot
+    cancelZone?.remove();
+    let dropped = false;
+    if (commit && active && !outside && slot !== null &&
+        row.isConnected) {
+      const resolution = resolveCurrentDrop(
+        snapshotIds, currentRules(), id, visibleIds, slot
       );
-      if (finalIndex !== null) handlers.move(id, finalIndex);
+      if (resolution.status === "move") {
+        handlers.move(id, resolution.index);
+        dropped = true;
+      } else if (resolution.status === "noop") {
+        dropped = true;
+      }
+      // "abort": the draft changed under the drag; dropped stays
+      // false so dragEnd reports the cancellation.
     }
     handlers.dragEnd?.(Boolean(active && !dropped));
   };
 
-  const onPointerMove = (event) => {
+  // Recompute activation/outside/slot from one pointer position.
+  // Shared by pointermove and pointerup: the release coordinates
+  // decide the drop, never the last move's -- a fast flick out of
+  // the list (or onto the cancel zone) with no intervening move
+  // event must cancel, and a flick back in must commit at the
+  // release slot. autoScroll is move-only; scrolling on release
+  // would shift the geometry under the deciding coordinates.
+  const updateDrag = (event, autoScroll) => {
     if (!session || event.pointerId !== session.pointerId) return;
     if (!session.row.isConnected) {
       // The row left the document despite the render gate (e.g. a
@@ -1022,12 +1130,13 @@ function wireRuleDrag(list, state, handlers) {
       finish(false);
       return;
     }
+    const dx = event.clientX - session.startX;
     // Include page scroll since pointerdown so the row stays under
     // the pointer while edge auto-scroll moves the page.
     const dy = event.clientY - session.startY +
       (window.scrollY - session.startScrollY);
     if (!session.active) {
-      if (Math.abs(dy) < DRAG_THRESHOLD_PX) return;
+      if (!isDragActivated(dx, dy)) return;
       session.active = true;
       session.row.classList.add("is-dragging");
       list.classList.add("rs-drag-active");
@@ -1035,6 +1144,15 @@ function wireRuleDrag(list, state, handlers) {
       session.indicator.className = "rs-drop-indicator";
       session.indicator.setAttribute("aria-hidden", "true");
       list.appendChild(session.indicator);
+      // Explicit cancel target, fixed on screen while dragging so
+      // touch can always reach it (the list bounds may be at the
+      // screen edge). pointer-events:none in CSS; the geometry
+      // check below is what arms it.
+      session.cancelZone = document.createElement("div");
+      session.cancelZone.className = "rs-drag-cancel-zone";
+      session.cancelZone.setAttribute("aria-hidden", "true");
+      session.cancelZone.textContent = t("rules.dragCancelZone");
+      list.appendChild(session.cancelZone);
       // offsetTop is layout position (transform does not affect
       // it), relative to the list, which is position:relative.
       session.rects = session.rows.map((row) => ({
@@ -1046,23 +1164,40 @@ function wireRuleDrag(list, state, handlers) {
     // Edge auto-scroll so long lists can be dragged past the fold;
     // geometry below is recomputed from the live list rect, so the
     // slot stays correct while the page moves under the pointer.
-    if (event.clientY < 56) window.scrollBy(0, -14);
-    else if (event.clientY > window.innerHeight - 56) window.scrollBy(0, 14);
-    session.row.style.transform = `translateY(${dy}px)`;
+    if (autoScroll) {
+      if (event.clientY < 56) window.scrollBy(0, -14);
+      else if (event.clientY > window.innerHeight - 56) {
+        window.scrollBy(0, 14);
+      }
+    }
+    // Follow the pointer sideways a little too (clamped, so a
+    // long horizontal drag reads as movement without the row
+    // leaving the list visually).
+    const visualDx = Math.max(-64, Math.min(64, dx));
+    session.row.style.transform =
+      `translate(${visualDx}px, ${dy}px)`;
     const listRect = list.getBoundingClientRect();
     const rects = session.rects;
-    // Far outside the list the drop cancels: hide the indicator
-    // and fade the row so the cancel state is visible before the
+    // Outside the list bounds (any side, reachable margins) or on
+    // the cancel zone the drop cancels: hide the indicator and
+    // fade the row so the cancel state is visible before the
     // release, and clear the slot so nothing can clamp-commit.
+    // Horizontal travel alone never cancels, so a desktop pointer
+    // drifting right across the row still drops normally.
     const zone = dropZoneFor(
       listRect,
       rects[0].top,
-      rects[rects.length - 1].top + rects[rects.length - 1].height
+      rects[rects.length - 1].top + rects[rects.length - 1].height,
+      window.innerWidth
     );
     session.outside = isOutsideDropZone(event.clientX, event.clientY, zone) ||
-      isDragCancelOffset(event.clientX - session.startX);
+      isInDragCancelZone(
+        event.clientX, event.clientY,
+        session.cancelZone?.getBoundingClientRect()
+      );
     session.row.classList.toggle("is-drag-cancel", session.outside);
     session.indicator.classList.toggle("is-cancel", session.outside);
+    session.cancelZone?.classList.toggle("is-armed", session.outside);
     if (session.outside) {
       session.slot = null;
       return;
@@ -1076,13 +1211,18 @@ function wireRuleDrag(list, state, handlers) {
     // Centre the 2px indicator in the inter-row gap.
     const offset = slot === 0 ? -3 : slot === rects.length ? 2 : -4;
     session.indicator.style.top = `${boundary + offset}px`;
-    const noop = resolveDropIndex(
-      state.draft.rules, session.id, session.visibleIds, slot
-    ) === null;
+    const noop = resolveCurrentDrop(
+      session.snapshotIds, currentRules(), session.id,
+      session.visibleIds, slot
+    ).status !== "move";
     session.indicator.classList.toggle("is-noop", noop);
   };
+  const onPointerMove = (event) => updateDrag(event, true);
   const onPointerUp = (event) => {
-    if (session && event.pointerId === session.pointerId) finish(true);
+    if (!session || event.pointerId !== session.pointerId) return;
+    // Decide from the release coordinates, not the last move.
+    updateDrag(event, false);
+    if (session) finish(true);
   };
   const onPointerCancel = (event) => {
     if (session && event.pointerId === session.pointerId) finish(false);
@@ -1104,11 +1244,23 @@ function wireRuleDrag(list, state, handlers) {
     const row = handle.closest("[data-rule-id]");
     if (!row) return;
     const rows = [...list.querySelectorAll("[data-rule-id]")];
+    const visibleIds = rows.map((entry) => entry.dataset.ruleId);
+    // Snapshot the current draft order the drop will be validated
+    // against. If the rendered rows already disagree with the
+    // current draft (stale DOM), do not start a drag whose slot
+    // geometry cannot map onto it.
+    const snapshotIds = currentRules().map((rule) => rule?.id);
+    const snapshotSet = new Set(snapshotIds);
+    if (!snapshotSet.has(row.dataset.ruleId) ||
+        visibleIds.some((id) => !snapshotSet.has(id))) {
+      return;
+    }
     session = {
       id: row.dataset.ruleId,
       row,
       rows,
-      visibleIds: rows.map((entry) => entry.dataset.ruleId),
+      visibleIds,
+      snapshotIds,
       handle,
       pointerId: event.pointerId,
       startX: event.clientX,
@@ -1118,7 +1270,8 @@ function wireRuleDrag(list, state, handlers) {
       outside: false,
       slot: null,
       rects: null,
-      indicator: null
+      indicator: null,
+      cancelZone: null
     };
     event.preventDefault();
     // Queue renders from the press, not the threshold: a rebuild

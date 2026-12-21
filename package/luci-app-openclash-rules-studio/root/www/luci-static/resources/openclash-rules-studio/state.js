@@ -1,6 +1,6 @@
-import { t, tn } from "./i18n.js?v=0.1.1-r23.2";
-import { normalizeFilters } from "./filters.js?v=0.1.1-r23.2";
-import { resolveRulePosition } from "./providers.js?v=0.1.1-r23.2";
+import { t, tn } from "./i18n.js?v=0.1.1-r23.5";
+import { normalizeFilters } from "./filters.js?v=0.1.1-r23.5";
+import { resolveRulePosition } from "./providers.js?v=0.1.1-r23.5";
 
 function clone(value) {
   return JSON.parse(JSON.stringify(value));

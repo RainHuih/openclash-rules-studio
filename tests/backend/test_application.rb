@@ -237,6 +237,61 @@ class ApplicationTest < Minitest::Test
     end
   end
 
+  # _raw bypass: a hybrid provider carrying known fields next
+  # to _raw (even nil) renders as a normal provider, so the
+  # save gate must judge its type/format/path -- the exact
+  # {behavior: classical, format: text, path: ./config.yaml}
+  # shape that leaked config lines through RULE-SET testing.
+  def test_save_draft_rejects_raw_hybrid_provider_fields
+    application, _store, _tmpdir = build_application
+    cases = {
+      "invalid_provider_path" => [
+        {"name" => "Evil", "behavior" => "classical", "format" => "text",
+         "path" => "./config.yaml", "extra" => {}, "_raw" => nil},
+        {"name" => "Evil", "type" => "file", "behavior" => "classical",
+         "format" => "text", "path" => "./config.yaml",
+         "extra" => {}, "_raw" => "justastring"}
+      ],
+      "invalid_provider_type" => [
+        {"name" => "Evil", "type" => "evil", "behavior" => "domain",
+         "path" => "./rule_provider/Evil.yaml", "extra" => {}, "_raw" => nil}
+      ],
+      "invalid_format" => [
+        {"name" => "Evil", "type" => "file", "behavior" => "domain",
+         "format" => "evil", "path" => "./rule_provider/Evil.yaml",
+         "extra" => {}, "_raw" => nil}
+      ]
+    }
+    cases.each do |code, providers|
+      providers.each do |provider|
+        draft = {"rules" => [], "providers" => [provider],
+                 "fake_ip_filters" => []}
+        error = assert_raises(OpenclashRulesStudio::Conflict,
+                              provider.inspect) do
+          application.save_draft(
+            {"revision" => nil, "base_digest" => "digest-1", "draft" => draft}
+          )
+        end
+        assert_equal code, error.code, provider.inspect
+      end
+    end
+
+    # Pure _raw (no known fields) and a hybrid whose fields are
+    # all legitimate stay saveable; the validator still blocks
+    # apply for the shape.
+    providers = [
+      {"name" => "RawNil", "extra" => {}, "_raw" => nil},
+      {"name" => "Hybrid", "type" => "file", "behavior" => "domain",
+       "format" => "yaml", "path" => "./rule_provider/Hybrid.yaml",
+       "extra" => {}, "_raw" => nil}
+    ]
+    draft = {"rules" => [], "providers" => providers, "fake_ip_filters" => []}
+    saved = application.save_draft(
+      {"revision" => nil, "base_digest" => "digest-1", "draft" => draft}
+    )
+    assert_equal providers.length, saved["providers"].length
+  end
+
   def test_save_draft_accepts_legitimate_provider_fields
     application, _store, _tmpdir = build_application
     providers = [

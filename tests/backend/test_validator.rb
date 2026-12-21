@@ -258,6 +258,22 @@ class ValidatorTest < Minitest::Test
     assert_equal ["invalid_provider_shape"], codes
   end
 
+  # A _raw hybrid with known fields renders as a normal
+  # provider, so validation judges its path too -- the shape
+  # error alone must not exempt ./config.yaml.
+  def test_flags_raw_hybrid_provider_path
+    draft = base_draft(
+      "providers" => [{ "id" => "p", "name" => "P", "type" => "file",
+                        "behavior" => "classical", "format" => "text",
+                        "path" => "./config.yaml", "extra" => {},
+                        "_raw" => nil }]
+    )
+    codes = @validator.validate(draft, ["DIRECT"]).map { |finding| finding["code"] }
+
+    assert_includes codes, "invalid_provider_shape"
+    assert_includes codes, "invalid_provider_path"
+  end
+
   def test_rejects_duplicate_rule_ids
     draft = base_draft(
       "rules" => [

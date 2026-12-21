@@ -1,6 +1,6 @@
-import { getLanguage, setLanguage, t } from "./i18n.js?v=0.1.1-r23.2";
-import { request } from "./api.js?v=0.1.1-r23.2";
-import { createInitialState, draftNeedsSave, duplicateProviderName, hasUnsavedWork, isDraftEditAction, reduce } from "./state.js?v=0.1.1-r23.2";
+import { getLanguage, setLanguage, t } from "./i18n.js?v=0.1.1-r23.5";
+import { request } from "./api.js?v=0.1.1-r23.5";
+import { createInitialState, draftNeedsSave, duplicateProviderName, hasUnsavedWork, isDraftEditAction, reduce } from "./state.js?v=0.1.1-r23.5";
 import {
   MAX_IMPORT_BYTES,
   batchDeleteConfirmMessage,
@@ -10,10 +10,11 @@ import {
   exportNotice,
   filterRules,
   renderRulesWorkspace,
+  resolveDragCancelNotice,
   ruleSignature,
   ruleTypeOptions,
   targetOptions
-} from "./rules.js?v=0.1.1-r23.2";
+} from "./rules.js?v=0.1.1-r23.5";
 import {
   buildRuleListPath,
   findRuleListConflict,
@@ -25,8 +26,8 @@ import {
   providerRefreshState,
   providerTypeOptions,
   renderProvidersWorkspace
-} from "./providers.js?v=0.1.1-r23.2";
-import { renderFiltersWorkspace } from "./filters.js?v=0.1.1-r23.2";
+} from "./providers.js?v=0.1.1-r23.5";
+import { renderFiltersWorkspace } from "./filters.js?v=0.1.1-r23.5";
 import {
   createLibraryProvider,
   defaultLibraryDownloadProxy,
@@ -36,7 +37,7 @@ import {
   libraryVariants,
   renderLibraryWorkspace,
   suggestLibraryTarget
-} from "./library.js?v=0.1.1-r23.2";
+} from "./library.js?v=0.1.1-r23.5";
 import {
   applyRequestBody,
   canApply,
@@ -50,11 +51,11 @@ import {
   renderApplyReview,
   reviewState,
   syncReviewWithDraft
-} from "./review.js?v=0.1.1-r23.2";
-import { WORKSPACE_TABS, nextTabIndex, shouldLoadLibrary, tabLabel } from "./tabs.js?v=0.1.1-r23.2";
-import { renderAboutWorkspace, shouldAutoCheckUpdate, updateBadgeVisible } from "./about.js?v=0.1.1-r23.2";
-import { createHitTestGate, normalizeTestResult, renderTesterWorkspace } from "./tester.js?v=0.1.1-r23.2";
-import { backupDiffSummary, formatBackupTime, renderBackupsWorkspace } from "./backups.js?v=0.1.1-r23.2";
+} from "./review.js?v=0.1.1-r23.5";
+import { WORKSPACE_TABS, nextTabIndex, shouldLoadLibrary, tabLabel } from "./tabs.js?v=0.1.1-r23.5";
+import { renderAboutWorkspace, shouldAutoCheckUpdate, updateBadgeVisible } from "./about.js?v=0.1.1-r23.5";
+import { clearProviderSearchResults, createHitTestGate, markTesterResultStale, normalizeTestResult, renderTesterWorkspace } from "./tester.js?v=0.1.1-r23.5";
+import { backupDiffSummary, formatBackupTime, renderBackupsWorkspace } from "./backups.js?v=0.1.1-r23.5";
 
 const root = document.getElementById("rules-studio");
 const content = document.getElementById("rs-content");
@@ -169,7 +170,7 @@ let dialogSeq = 0;
 // the pre-import local draft over the imported one.
 let importingDraft = false;
 let testerView = {
-  query: "", testing: false, result: null, error: null,
+  query: "", testing: false, result: null, error: null, resultStale: false,
   providerResults: [], providerResultsQuery: "", providerSearchError: null
 };
 let providerSearchTimer = null;
@@ -184,6 +185,10 @@ const testerGate = createHitTestGate();
 // stats/health arrivals all funnel through render(), so gating
 // render() covers them; state itself still updates immediately.
 const dragRenderGate = createDragRenderGate();
+// Notice on screen when the current drag started. A notice that
+// arrives during the drag (e.g. a queued autosave error) has not
+// been seen yet; the drag-cancel message must not overwrite it.
+let noticeAtDragStart = null;
 // Live provider baseline for the Refresh gate: name -> signature,
 // captured when a load returns the live config (no saved draft,
 // revision null). Editing a provider afterwards compares against
@@ -238,6 +243,21 @@ function dispatch(action) {
     // validation result, which no longer describes this draft.
     reviewGate.invalidate();
     review = invalidateValidation(review);
+    // Same for the hit tester: an in-flight test describes the
+    // old rules and must not land, and a shown result is marked
+    // stale instead of looking current when the user returns to
+    // the Tester tab after editing rules.
+    testerGate.invalidate();
+    testerView = markTesterResultStale(testerView);
+    // Same for the provider-entry search: results describe the
+    // old draft's providers. Bump the sequence so an in-flight
+    // search cannot land as current, cancel a pending debounced
+    // search (it would query the not-yet-saved draft), and
+    // clear the shown results/error.
+    providerSearchSeq += 1;
+    clearTimeout(providerSearchTimer);
+    providerSearchTimer = null;
+    testerView = clearProviderSearchResults(testerView);
     if (isDraftEditAction(action.type)) {
       // Shadow warnings describe the draft as loaded; any edit,
       // reorder or disable makes them stale. Clear them (and the
@@ -851,7 +871,10 @@ async function runTesterTest(query) {
   // Enter stay live while a test runs); the gate drops whichever
   // response is no longer current.
   const seq = testerGate.begin(query);
-  testerView = { ...testerView, query, testing: true, result: null, error: null };
+  testerView = {
+    ...testerView, query, testing: true,
+    result: null, error: null, resultStale: false
+  };
   render();
   // Stale arrival: never touch query/result/error. Only clear the
   // testing flag when no newer test owns it (input moved on), and
@@ -897,6 +920,16 @@ async function runTesterTest(query) {
 // renderTesterWorkspace (view fields + options argument); a stale
 // response for an older query never overwrites newer results.
 // Failures stay local to the tester (no global notice per keystroke).
+//
+// The backend searches the saved draft (draft_store), so like the
+// exact hit test this saves first: the 250ms search debounce beats
+// the 800ms autosave debounce, and a search typed inside that dirty
+// window would otherwise query the previous saved draft and land
+// as current -- the later draft-saved dispatch does not clear
+// results (the draft reference does not change there). A clean
+// draft resolves saveDraft immediately with no request, so typing
+// latency is unchanged; a failed save lands as the local search
+// error instead of searching the stale saved draft.
 function scheduleProviderSearch(query) {
   clearTimeout(providerSearchTimer);
   const trimmed = String(query || "").trim();
@@ -912,13 +945,34 @@ function scheduleProviderSearch(query) {
     }
     return;
   }
+  // Claim the sequence at schedule time, not when the timer fires:
+  // typing a newer query immediately supersedes a search still in
+  // its save/request await, so it can neither issue a duplicate
+  // request for the old query nor land over the newer input.
+  const seq = ++providerSearchSeq;
   providerSearchTimer = setTimeout(async () => {
-    const seq = ++providerSearchSeq;
+    // Superseded by newer input (sequence bump), a draft change
+    // (dispatch bumps the sequence and clears results), or the
+    // query moving on while the save was in flight.
+    const superseded = () =>
+      seq !== providerSearchSeq ||
+      String(testerView.query || "").trim() !== trimmed;
+    if (state.loading || superseded()) return;
     try {
+      // Save until clean, like apply/export: an autosave already
+      // in flight may predate the latest edits, and awaiting only
+      // that shared promise would still search the old draft. The
+      // shared savePromise keeps this to one save request; the
+      // pending autosave timer later no-ops on the clean draft.
+      await saveDraft();
+      while (state.dirty && !state.loading && !superseded()) {
+        await saveDraft();
+      }
+      if (state.loading || superseded()) return;
       const response = await request(
         "provider-search", { query: trimmed }, { base: apiBase, token }
       );
-      if (seq !== providerSearchSeq) return;
+      if (superseded()) return;
       const data = response.data;
       const results = Array.isArray(data)
         ? data
@@ -930,7 +984,10 @@ function scheduleProviderSearch(query) {
         providerSearchError: null
       };
     } catch (error) {
-      if (seq !== providerSearchSeq) return;
+      // Covers the save as well as the search: on save failure no
+      // provider-search request was issued against the stale
+      // saved draft, and the error shows in place of results.
+      if (superseded()) return;
       testerView = {
         ...testerView,
         providerResults: [],
@@ -1792,14 +1849,25 @@ function ruleHandlers() {
     toggle: (id) => dispatch({ type: "rule-toggled", id }),
     remove: (id) => dispatch({ type: "rule-deleted", id }),
     move: (id, index) => dispatch({ type: "rule-moved", id, index }),
-    dragStart: () => dragRenderGate.begin(),
+    // Drop resolution reads the live draft, not the render-time
+    // closure: the draft can be replaced under an active drag.
+    currentRules: () => state.draft.rules,
+    dragStart: () => {
+      noticeAtDragStart = state.notice;
+      dragRenderGate.begin();
+    },
     dragEnd: (cancelled) => {
       if (cancelled) {
         dispatch({
           type: "notice",
-          notice: { level: "warning", message: t("rules.dragCancelled") }
+          // Preserve a notice queued during the drag (autosave
+          // error) instead of overwriting it unseen.
+          notice: resolveDragCancelNotice(
+            state.notice, noticeAtDragStart, t("rules.dragCancelled")
+          )
         });
       }
+      noticeAtDragStart = null;
       // Flush the render queued during the drag (autosave/stats/
       // health arrivals, the drop commit, or the cancel notice).
       if (dragRenderGate.end()) render();
@@ -2516,25 +2584,30 @@ async function load() {
     const response = await request("state", {}, { base: apiBase, token });
     const data = response.data;
     loadFailed = false;
+    // No saved draft (revision null) means the loaded draft IS the
+    // live config: snapshot its providers as the Refresh baseline.
+    // A saved draft may differ from live, so the baseline is
+    // unknown until apply/discard reloads the live config.
+    // Capture BEFORE dispatching draft-loaded: dispatch renders
+    // synchronously, and capturing afterwards left the first frame
+    // gated against the previous (or null) baseline -- wrong
+    // until some later render happened to flush, which could be
+    // as late as the provider-health load settling.
+    const loadedRevision = data.draft?.revision ?? null;
+    liveProviderBaseline = loadedRevision === null
+      ? liveProviderSignatures(data.draft?.providers)
+      : null;
     dispatch({
       type: "draft-loaded",
       draft: data.draft,
       digest: data.digest,
-      revision: data.draft?.revision ?? null,
+      revision: loadedRevision,
       groups: data.groups,
       shadowWarnings: data.shadow_warnings || []
     });
     loadedRuleSignatures = new Map(
       state.draft.rules.map((rule) => [rule.id, ruleSignature(rule)])
     );
-    // No saved draft (revision null) means the loaded draft IS the
-    // live config: snapshot its providers as the Refresh baseline.
-    // A saved draft may differ from live, so the baseline is
-    // unknown until apply/discard reloads the live config.
-    liveProviderBaseline = state.revision === null ||
-        state.revision === undefined
-      ? liveProviderSignatures(state.draft.providers)
-      : null;
     const perceived = await perceiveApplyState();
     if (state.activeTab === "rules") loadRuleStats();
     if (state.activeTab === "providers") loadProviderHealth();

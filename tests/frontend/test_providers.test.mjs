@@ -158,7 +158,7 @@ test("provider dialog warns that editing a redacted URL discards its hidden toke
     "utf8"
   );
   assert.match(app, /data-url-redacted-hint/);
-  assert.match(app, /hidden token/);
+  assert.match(app, /dialog\.provider\.urlRedactedHint/);
   assert.match(app, /provider\?\.url_redacted/);
 });
 
@@ -509,4 +509,141 @@ test("workspace refresh button calls refreshProvider and spins until it settles"
   } finally {
     globalThis.document = previousDocument;
   }
+});
+
+test("M-F5: refresh gate enables only applied-unchanged providers", async () => {
+  const {
+    liveProviderSignatures, providerRefreshState, providerSignature
+  } = await import(
+    "../../package/luci-app-openclash-rules-studio/root/www/luci-static/resources/openclash-rules-studio/providers.js"
+  );
+  const live = provider();
+  const baseline = liveProviderSignatures([live]);
+  // Applied and unchanged (id is draft-local, ignored).
+  assert.deepEqual(
+    providerRefreshState(provider({ id: "other-id" }), baseline),
+    { enabled: true, reason: "live", hint: "" }
+  );
+  // Dialog round-trip noise does not gate: format default,
+  // empty payload/extra, numeric interval, trimmed fields.
+  assert.equal(providerRefreshState(provider({
+    format: "yaml", payload: [], interval: "86400",
+    url: " https://example.com/rules.yaml "
+  }), baseline).enabled, true);
+  // Draft-new provider: not in live.
+  const added = providerRefreshState(
+    provider({ id: "provider-2", name: "NewList" }), baseline
+  );
+  assert.equal(added.enabled, false);
+  assert.equal(added.reason, "new");
+  assert.match(added.hint, /Apply changes first/);
+  // Changed vs live (URL, interval, rename all gate).
+  for (const changed of [
+    provider({ url: "https://example.com/other.yaml" }),
+    provider({ interval: 3600 }),
+    provider({ name: "Renamed" }),
+    provider({ type: "file", path: "./rule_provider/example.yaml" })
+  ]) {
+    const state = providerRefreshState(changed, baseline);
+    assert.equal(state.enabled, false, JSON.stringify(changed));
+    assert.ok(["changed", "new"].includes(state.reason));
+    assert.match(state.hint, /Apply changes first/);
+  }
+  // Unknown baseline (saved draft loaded): everything gated.
+  const unknown = providerRefreshState(live, null);
+  assert.equal(unknown.enabled, false);
+  assert.equal(unknown.reason, "unknown");
+  assert.match(unknown.hint, /Apply changes first/);
+  // Signature is field-order independent.
+  assert.equal(
+    providerSignature({ name: "Example", type: "http", interval: 5 }),
+    providerSignature({ interval: 5, type: "http", name: "Example" })
+  );
+});
+
+test("M-F5: gated refresh button is disabled with a visible hint", async () => {
+  const { liveProviderSignatures, renderProviderRefreshButton } =
+    await import(
+      "../../package/luci-app-openclash-rules-studio/root/www/luci-static/resources/openclash-rules-studio/providers.js"
+    );
+  const { providerRefreshState } = await import(
+    "../../package/luci-app-openclash-rules-studio/root/www/luci-static/resources/openclash-rules-studio/providers.js"
+  );
+  const baseline = liveProviderSignatures([provider()]);
+  const gate = providerRefreshState(
+    provider({ name: "NewList" }), baseline
+  );
+  const html = renderProviderRefreshButton(
+    provider({ name: "NewList" }), { refreshGate: gate }
+  );
+  assert.match(html, /data-action="refresh-provider"[^>]* disabled/);
+  assert.match(html, /data-refresh-gated="true"/);
+  assert.match(html, /title="Apply changes first:/);
+  assert.match(html, /rs-provider-refresh-hint">Apply first</);
+  // Enabled provider: no hint, not disabled.
+  const liveHtml = renderProviderRefreshButton(provider(), {
+    refreshGate: providerRefreshState(provider(), baseline)
+  });
+  assert.doesNotMatch(liveHtml, /disabled/);
+  assert.doesNotMatch(liveHtml, /rs-provider-refresh-hint/);
+});
+
+test("M-F5: workspace gates per provider; app captures live baseline", async () => {
+  const { liveProviderSignatures, renderProvidersWorkspace } =
+    await import(
+      "../../package/luci-app-openclash-rules-studio/root/www/luci-static/resources/openclash-rules-studio/providers.js"
+    );
+  const previousDocument = globalThis.document;
+  globalThis.document = { createElement: (tag) => new FakeElement(tag) };
+  try {
+    const handlers = {
+      addList() {}, addProvider() {}, edit() {}, remove() {}, test() {}
+    };
+    const state = {
+      draft: {
+        providers: [
+          provider(),
+          provider({ id: "provider-2", name: "NewList" }),
+          provider({ id: "provider-3", name: "Other", interval: 60 })
+        ]
+      },
+      providerHealth: []
+    };
+    const baseline = liveProviderSignatures([
+      provider(), provider({ id: "provider-3", name: "Other" })
+    ]);
+    const root = renderProvidersWorkspace(state, handlers, {
+      refreshingProviders: new Set(),
+      liveProviderSignatures: baseline
+    });
+    const buttons = root.querySelectorAll('[data-action="refresh-provider"]');
+    assert.deepEqual(buttons.map((button) => button.disabled),
+      [false, true, true]);
+    assert.match(root.querySelector(".rs-provider-refresh-hint").textContent,
+      /Apply first/);
+    // Unknown baseline gates every row.
+    const unknownRoot = renderProvidersWorkspace(state, handlers, {
+      refreshingProviders: new Set(),
+      liveProviderSignatures: null
+    });
+    assert.deepEqual(
+      unknownRoot.querySelectorAll('[data-action="refresh-provider"]')
+        .map((button) => button.disabled),
+      [true, true, true]
+    );
+  } finally {
+    globalThis.document = previousDocument;
+  }
+  const app = readFileSync(
+    new URL(
+      "../../package/luci-app-openclash-rules-studio/root/www/luci-static/resources/openclash-rules-studio/app.js",
+      import.meta.url
+    ),
+    "utf8"
+  );
+  // Baseline captured only when the load is the live config.
+  assert.match(app, /liveProviderBaseline = state\.revision === null/);
+  assert.match(app, /liveProviderSignatures\(state\.draft\.providers\)/);
+  // Delegated clicks are gated too, not just the button.
+  assert.match(app, /providerRefreshState\(\s*draftProvider, liveProviderBaseline\s*\)/);
 });

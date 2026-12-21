@@ -368,19 +368,51 @@ module OpenclashRulesStudio
     # Entries of one configured provider, through the same loader
     # RULE-SET evaluation uses (inline payload, yaml/text file,
     # size/entry caps, realpath symlink safety): {entries:,
-    # truncated:} or {error: reason}. Public so ProviderSearch can
-    # reuse the parsing/safety instead of duplicating it.
-    def provider_entries(name)
+    # truncated:, bytes:} or {error: reason}. Public so
+    # ProviderSearch can reuse the parsing/safety instead of
+    # duplicating it.
+    #
+    # strict: (provider search) additionally enforces the shared
+    # ProviderPath policy -- type must be http/file/inline, format
+    # yaml/text/mrs or absent, and a configured path must be on
+    # the rule_provider/proxy_provider whitelist. Search returns
+    # entry text to the client, so it must never read a file the
+    # validator would have rejected (the loose loader below
+    # accepts any relative path under the OpenClash home, which
+    # includes the main config). RULE-SET evaluation keeps the
+    # loose resolution: it only reports match/no-match for the
+    # provider the live rules already reference, and live
+    # configs with legacy paths must keep evaluating.
+    #
+    # max_bytes: caps this load against a caller-wide byte
+    # budget (provider search across providers). A file larger
+    # than the remaining budget is refused unread ({error:,
+    # truncated: true}); an inline payload is cut at the budget
+    # with truncated: true. bytes: reports what was charged.
+    def provider_entries(name, strict: false, max_bytes: nil)
       provider = @providers[name.to_s]
       return {error: "rule provider \"#{name}\" is not defined"} unless provider
 
-      load_provider(name.to_s, provider)
+      load_provider(name.to_s, provider, strict: strict, max_bytes: max_bytes)
     end
 
     private
 
     def no_resolve?(entry)
       entry.options.any? { |option| option.to_s.downcase == "no-resolve" }
+    end
+
+    # Mihomo's `src` option on GEOIP/IP-ASN/IP-CIDR/IP-CIDR6:
+    # match the source IP instead of the destination. This
+    # tester is given only a destination domain/IP, so the
+    # verdict is unknown whatever the input kind -- and
+    # no-resolve cannot make it a definite no for a domain,
+    # because the lookup never needed the destination resolved.
+    SRC_OPTION_TYPES = %w[GEOIP IP-ASN IP-CIDR IP-CIDR6].freeze
+
+    def src_option?(entry)
+      SRC_OPTION_TYPES.include?(entry.type) &&
+        entry.options.any? { |option| option.to_s.downcase == "src" }
     end
 
     # "example.com", "example.com:443", "1.2.3.4", "1.2.3.4:53",
@@ -457,6 +489,13 @@ module OpenclashRulesStudio
     def evaluate(entry, input, depth = 0)
       host = input[:host]
       payload = entry.payload.to_s
+      # `src` flips GEOIP/IP-ASN/IP-CIDR/IP-CIDR6 to the source
+      # IP (see src_option?): unknown for domain and IP input
+      # alike, with or without no-resolve. Classical provider
+      # entries reach here through the same evaluate, so they
+      # inherit the contract.
+      return [:unknown, "needs source IP"] if src_option?(entry)
+
       case entry.type
       when "MATCH"
         [:match, nil]
@@ -608,19 +647,48 @@ module OpenclashRulesStudio
       end
     end
 
-    # Returns {entries:, truncated:} or {error: reason}. Cached per
-    # provider name so repeated RULE-SET rules read the file once.
-    def load_provider(name, provider)
-      @provider_cache[name] ||= begin
+    # Returns {entries:, truncated:, bytes:} or {error: reason}.
+    # Cached per provider name (and load options) so repeated
+    # RULE-SET rules read the file once.
+    def load_provider(name, provider, strict: false, max_bytes: nil)
+      @provider_cache[[name, strict, max_bytes]] ||= begin
+        strict_error = strict ? strict_provider_error(provider) : nil
         format = provider_format(provider)
-        if format == "mrs"
+        if strict_error
+          {error: strict_error}
+        elsif format == "mrs"
           {error: "mrs binary provider cannot be evaluated locally"}
         elsif provider["type"].to_s == "inline"
-          entries_result(Array(provider["payload"]).map(&:to_s))
+          entries_result(Array(provider["payload"]).map(&:to_s),
+                         max_bytes: max_bytes)
         else
-          load_provider_file(name, provider, format)
+          load_provider_file(name, provider, format,
+                             strict: strict, max_bytes: max_bytes)
         end
       end
+    end
+
+    # Provider-search gate (see provider_entries): the shared
+    # type/format/path whitelist. A configured path must be
+    # exactly on the whitelist; an absent/empty path keeps the
+    # default rule_provider/<name> probe, and inline payloads
+    # need no file at all.
+    def strict_provider_error(provider)
+      unless ProviderPath.valid_type?(provider["type"])
+        return "rule provider type is not supported"
+      end
+      format = provider["format"]
+      unless format.nil? || format.to_s.strip.empty? ||
+             ProviderPath.valid_format?(format)
+        return "rule provider format is not supported"
+      end
+      path = provider["path"]
+      unless path.nil? || (path.is_a?(String) && path.empty?) ||
+             ProviderPath.allowed?(path)
+        return "rule provider file path is not allowed"
+      end
+
+      nil
     end
 
     def provider_format(provider)
@@ -634,17 +702,44 @@ module OpenclashRulesStudio
       "yaml"
     end
 
-    def entries_result(entries)
-      cleaned = entries.map { |e| e.to_s.strip }
-                       .reject { |e| e.empty? || e.start_with?("#") }
+    # Cleaned entries under the entry cap and, when given, a byte
+    # budget charged per raw entry (bytes + 1 separator). The
+    # walk stops at whichever cap hits first instead of cleaning
+    # an unbounded payload and slicing afterwards; truncated is
+    # set when entries remain unexamined. bytes: is the charge
+    # (for file loads the caller overrides it with the file size,
+    # which is what was actually read).
+    def entries_result(entries, max_bytes: nil, bytes_override: nil)
+      cleaned = []
+      bytes = 0
+      truncated = false
+      entries.each_with_index do |raw, index|
+        entry = raw.to_s
+        cost = entry.bytesize + 1
+        if max_bytes && bytes + cost > max_bytes
+          truncated = true
+          break
+        end
+        bytes += cost
+        stripped = entry.strip
+        next if stripped.empty? || stripped.start_with?("#")
+
+        cleaned << stripped
+        if cleaned.length >= MAX_PROVIDER_ENTRIES
+          truncated ||= index < entries.length - 1
+          break
+        end
+      end
       {
-        entries: cleaned.first(MAX_PROVIDER_ENTRIES),
-        truncated: cleaned.length > MAX_PROVIDER_ENTRIES
+        entries: cleaned,
+        truncated: truncated,
+        bytes: bytes_override.nil? ? bytes : bytes_override
       }
     end
 
-    def load_provider_file(name, provider, format)
-      candidate, allowed_dir, error = resolve_provider_path(name, provider)
+    def load_provider_file(name, provider, format, strict: false, max_bytes: nil)
+      candidate, allowed_dir, error =
+        resolve_provider_path(name, provider, strict: strict)
       return {error: error} if error
 
       # Symlink safety, same approach as ProviderTester#test_file:
@@ -664,19 +759,31 @@ module OpenclashRulesStudio
         return {error: "rule provider file path is not allowed"}
       end
       return {error: "rule provider file is not a regular file"} unless File.file?(real_path)
-      if File.size(real_path) > MAX_PROVIDER_BYTES
-        return {error: "rule provider file exceeds the size limit"}
+      file_size = File.size(real_path)
+      if file_size > MAX_PROVIDER_BYTES
+        return {error: "rule provider file exceeds the size limit",
+                truncated: true, bytes: 0}
+      end
+      # Caller-wide byte budget (provider search): refuse unread
+      # rather than reading a file the budget cannot pay for, so
+      # later smaller providers can still be searched. The
+      # caller marks the search truncated from this result.
+      if max_bytes && file_size > max_bytes
+        return {error: "rule provider file exceeds the search byte budget",
+                truncated: true, bytes: 0}
       end
 
-      content = File.binread(real_path, MAX_PROVIDER_BYTES + 1)
-      if content.bytesize > MAX_PROVIDER_BYTES
-        return {error: "rule provider file exceeds the size limit"}
+      limit = max_bytes ? [MAX_PROVIDER_BYTES, max_bytes].min : MAX_PROVIDER_BYTES
+      content = File.binread(real_path, limit + 1)
+      if content.bytesize > limit
+        return {error: "rule provider file exceeds the size limit",
+                truncated: true, bytes: 0}
       end
       content = content.force_encoding(Encoding::UTF_8)
       return {error: "rule provider file is not valid UTF-8"} unless content.valid_encoding?
 
       if format == "text"
-        entries_result(content.lines)
+        entries_result(content.lines, bytes_override: content.bytesize)
       elsif format == "yaml"
         # AST fidelity: Psych defaults would read payload entries
         # yes/on as boolean true, Mihomo reads them as strings.
@@ -684,7 +791,8 @@ module OpenclashRulesStudio
         payload = parsed.is_a?(Hash) ? parsed["payload"] : nil
         return {error: "rule provider file has no payload list"} unless payload.is_a?(Array)
 
-        entries_result(payload.map(&:to_s))
+        entries_result(payload.map(&:to_s),
+                       bytes_override: content.bytesize)
       else
         {error: "rule provider format \"#{format}\" cannot be evaluated locally"}
       end
@@ -693,11 +801,26 @@ module OpenclashRulesStudio
     end
 
     # Returns [candidate_path, allowed_dir, error_or_nil].
-    def resolve_provider_path(name, provider)
-      configured = provider["path"].to_s.strip
+    def resolve_provider_path(name, provider, strict: false)
       root = File.expand_path(@file_root)
+      if strict && provider["path"].is_a?(String) &&
+         !provider["path"].empty?
+        # Whitelist shape already judged in strict_provider_error;
+        # re-parse here so this resolver is safe on its own. The
+        # candidate is built from the parsed segments only, never
+        # from the configured string.
+        parsed_path = ProviderPath.parse(provider["path"])
+        return [nil, nil, "rule provider file path is not allowed"] unless parsed_path
+
+        dir, filename = parsed_path
+        return [File.join(root, dir, filename), anchored_dir(root, dir), nil]
+      end
+
+      configured = provider["path"].to_s.strip
       if configured.empty?
-        if name.include?("/") || name.include?("\\") || name.include?("..")
+        if name.empty? || name == "." || name.include?("/") ||
+           name.include?("\\") || name.include?("..") ||
+           name.match?(/[\x00-\x1f\x7f]/)
           return [nil, nil, "rule provider name cannot be used as a file name"]
         end
 

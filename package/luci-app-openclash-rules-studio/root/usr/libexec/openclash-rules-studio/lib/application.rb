@@ -117,6 +117,21 @@ module OpenclashRulesStudio
     # backend only caps it and strips control characters.
     MAX_RELEASE_NOTES_CHARS = 8_000
 
+    # Release JSON body cap, identical on the direct Net::HTTP
+    # route and the proxy curl route (--max-filesize): a latest
+    # release payload is tens of KiB, so 1 MiB is generous, and
+    # neither route may buffer an unbounded body on the router.
+    MAX_RELEASE_JSON_BYTES = 1024 * 1024
+    # Total monotonic budget for the direct fetch (connect +
+    # body), matching the proxy route's curl --max-time 10. The
+    # per-read timeout alone does not bound a slow trickle that
+    # keeps resetting it.
+    MAX_RELEASE_FETCH_SECONDS = 10.0
+
+    # Direct release fetch exceeded the body cap or the total
+    # deadline; treated like a transport failure (proxy retry).
+    class ReleaseFetchLimit < StandardError; end
+
     # Latest GitHub release for this repository. The repo is private, so
     # an unauthenticated check normally returns 404; report that as
     # "unavailable" instead of failing, and start working automatically
@@ -186,22 +201,62 @@ module OpenclashRulesStudio
     # transport failure (no HTTP response at all) retries through
     # the discovered local Mihomo proxy, mirroring SelfUpdater's
     # download routes in reverse. Returns [http_code, body].
+    #
+    # The body is streamed under the same 1 MiB cap the proxy
+    # route enforces with curl --max-filesize, and the whole
+    # fetch under a monotonic deadline: response.body would
+    # buffer an unbounded payload, and a slow trickle can keep
+    # a per-read timeout alive indefinitely. On the trimmed
+    # router the Net::HTTP shim downloads via curl, so the cap
+    # is also handed to it (max_body_bytes, feature-detected --
+    # real Net::HTTP::Get has no such writer) to abort the
+    # transfer instead of filling its tempfile, and the
+    # remaining deadline shrinks its --max-time.
     def fetch_latest_release_json
+      deadline = monotonic_now + MAX_RELEASE_FETCH_SECONDS
+      code = 0
+      # Binary while streaming (chunks arrive as bytes); the
+      # completed JSON text is re-tagged UTF-8 on return.
+      body = +"".b
       # Path-string request: the trimmed-router Net::HTTP compat shim
       # only accepts a path, not a URI object.
-      response = Net::HTTP.start(
+      Net::HTTP.start(
         "api.github.com", 443, use_ssl: true, open_timeout: 5, read_timeout: 8
       ) do |http|
         request = Net::HTTP::Get.new("/repos/#{REPOSITORY}/releases/latest")
         request["Accept"] = "application/vnd.github+json"
         request["User-Agent"] = "openclash-rules-studio/#{VERSION}"
-        http.request(request)
+        if request.respond_to?(:max_body_bytes=)
+          request.max_body_bytes = MAX_RELEASE_JSON_BYTES
+        end
+        remaining = deadline - monotonic_now
+        raise ReleaseFetchLimit, "release fetch deadline exceeded" if remaining <= 0
+
+        http.read_timeout = remaining if http.respond_to?(:read_timeout=)
+        http.request(request) do |response|
+          code = response.code.to_i
+          response.read_body do |chunk|
+            body << chunk
+            if body.bytesize > MAX_RELEASE_JSON_BYTES
+              raise ReleaseFetchLimit, "release response exceeds the size limit"
+            end
+            if monotonic_now >= deadline
+              raise ReleaseFetchLimit, "release fetch deadline exceeded"
+            end
+          end
+        end
       end
-      return [response.code.to_i, response.body] unless response.code.to_i.zero?
+      return [code, body.force_encoding(Encoding::UTF_8)] unless code.zero?
 
       proxy_latest_release_json || [0, ""]
     rescue StandardError
       proxy_latest_release_json || raise
+    end
+
+    def monotonic_now
+      Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    rescue StandardError
+      Time.now.to_f
     end
 
     def proxy_latest_release_json
@@ -215,7 +270,7 @@ module OpenclashRulesStudio
         "--connect-timeout", "5", "--max-time", "10",
         "--proxy", "#{scheme}://127.0.0.1:#{port}",
         "--proto", "=https",
-        "--max-filesize", (1024 * 1024).to_s,
+        "--max-filesize", MAX_RELEASE_JSON_BYTES.to_s,
         "--header", "Accept: application/vnd.github+json",
         "--header", "User-Agent: openclash-rules-studio/#{VERSION}",
         "--write-out", "\n%{http_code}",
@@ -341,6 +396,7 @@ module OpenclashRulesStudio
             "invalid_draft_shape", "provider payload must be an array"
           )
         end
+        validate_provider_save_fields(provider)
       end
       # Duplicate rule ids make UI edit/delete/shadow addressing
       # hit several rules at once; reject on save (import rejects
@@ -358,6 +414,46 @@ module OpenclashRulesStudio
         seen_rule_ids[rule_id] = true
       end
       scan_draft_value(draft)
+    end
+
+    # Provider type/format/path gate at save time, using the
+    # shared ProviderPath whitelist (same rules the validator
+    # applies before apply and the provider-search loader
+    # enforces before reading). Rejecting here means a crafted
+    # draft cannot even store a provider pointing outside
+    # rule_provider/proxy_provider/ for a later search to read,
+    # and an unknown type cannot ride along to be treated as a
+    # file provider. Present-but-invalid is rejected; absent or
+    # empty stays saveable (format defaults to yaml, an absent
+    # path uses the default probe, and a type-less live provider
+    # must remain editable -- the validator still blocks apply).
+    # _raw providers are preserved verbatim from a non-mapping
+    # live entry and carry no fields to judge; apply is blocked
+    # for them by the validator.
+    def validate_provider_save_fields(provider)
+      return if provider.key?("_raw")
+
+      type = provider["type"]
+      if !type.nil? && !ProviderPath.valid_type?(type)
+        raise Conflict.new(
+          "invalid_provider_type", "unsupported provider type"
+        )
+      end
+      format = provider["format"]
+      if !format.nil? && !format.to_s.strip.empty? &&
+         !ProviderPath.valid_format?(format)
+        raise Conflict.new(
+          "invalid_format", "unsupported provider format"
+        )
+      end
+      path = provider["path"]
+      return if path.nil? || (path.is_a?(String) && path.empty?)
+      return if ProviderPath.allowed?(path)
+
+      raise Conflict.new(
+        "invalid_provider_path",
+        "provider path must be a fixed OpenClash provider path"
+      )
     end
 
     # Iterative whole-draft scan: depth, node count, string bytes,
@@ -765,6 +861,17 @@ module OpenclashRulesStudio
       unless name.is_a?(String) && !name.empty? && name.length <= 512 &&
              !name.match?(/[\x00-\x1f\x7f]/)
         raise Conflict.new("invalid_provider_name", "provider name is required")
+      end
+      # "." / ".." are dot segments in the controller URL
+      # (PUT /providers/rules/.. collapses to /providers/ under
+      # dot-segment removal) and unsafe provider names per the
+      # validator; refuse them at the entry even when a live
+      # config carries such a provider. Other names the
+      # validator dislikes (slashes, spaces) are safely escaped
+      # as one path segment by MihomoClient, so a live provider
+      # with such a name stays refreshable.
+      if name == "." || name == ".."
+        raise Conflict.new("invalid_provider_name", "provider name is not allowed")
       end
 
       known = known_provider_names

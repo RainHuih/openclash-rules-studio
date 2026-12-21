@@ -1,4 +1,4 @@
-import { t, tn } from "./i18n.js?v=0.1.1-r23.1";
+import { t, tn } from "./i18n.js?v=0.1.1-r23.2";
 
 export const RULE_COLUMNS = Object.freeze(["#", "On", "Type", "Match", "Target", "Actions"]);
 export const RULE_TYPES = Object.freeze([
@@ -825,7 +825,12 @@ function moveButton(label, ariaLabel, disabled, onClick) {
 // only -- transform on the row plus an insertion indicator -- and
 // commits exactly one handlers.move() on drop, which is one state
 // mutation and one autosave. Esc / pointercancel abort with no
-// mutation. The arrow buttons remain the keyboard path.
+// mutation, as does releasing far outside the list (no clamped
+// commit to the first/last slot). Renders requested during the
+// drag are queued by the caller (handlers.dragStart/dragEnd +
+// createDragRenderGate) so autosave/stats/health arrivals cannot
+// replace the list mid-gesture. The arrow buttons remain the
+// keyboard path.
 //
 // Drag is disabled in batch-select mode by construction: the handle
 // is replaced by the selection checkbox there, so there is nothing
@@ -885,6 +890,84 @@ export function resolveDropIndex(rules, draggedId, visibleIds, slot) {
 
 const DRAG_THRESHOLD_PX = 4;
 
+// Render gate for an active drag. Rebuilding the list mid-drag
+// (autosave completion, rule-stats/provider-health arrival, any
+// dispatch) replaces the dragged row and kills the gesture, so
+// renders requested between begin() and end() are queued instead:
+// request() returns false while dragging and remembers that a
+// render is owed; end() returns whether the caller must flush one
+// render now. State updates themselves are never deferred, only
+// the DOM rebuild.
+export function createDragRenderGate() {
+  let dragging = false;
+  let pending = false;
+  return {
+    begin() {
+      dragging = true;
+    },
+    // True when the caller may render now; false when the render
+    // was queued behind the drag.
+    request() {
+      if (!dragging) return true;
+      pending = true;
+      return false;
+    },
+    // Ends the drag; true when a queued render must flush.
+    end() {
+      dragging = false;
+      const flush = pending;
+      pending = false;
+      return flush;
+    },
+    isDragging() {
+      return dragging;
+    },
+    hasPending() {
+      return pending;
+    }
+  };
+}
+
+// How far past the list a pointer may stray before the drop counts
+// as "outside" and cancels instead of clamping to the first/last
+// slot. Horizontal stray is the touch cancel affordance (drag
+// sideways off the list and release); the larger vertical margin
+// keeps edge auto-scroll usable while still cancelling a release
+// far above the first row or below the last.
+export const DRAG_CANCEL_MARGIN_X_PX = 64;
+export const DRAG_CANCEL_MARGIN_Y_PX = 96;
+
+// Drop zone in client coordinates for a list rect plus the first
+// and last row offsets within it. A pointer outside the zone
+// cancels the drag on release (no clamped commit).
+export function dropZoneFor(listRect, firstRowTop, lastRowBottom) {
+  return {
+    left: listRect.left - DRAG_CANCEL_MARGIN_X_PX,
+    right: listRect.right + DRAG_CANCEL_MARGIN_X_PX,
+    top: listRect.top + firstRowTop - DRAG_CANCEL_MARGIN_Y_PX,
+    bottom: listRect.top + lastRowBottom + DRAG_CANCEL_MARGIN_Y_PX
+  };
+}
+
+// Horizontal travel from the grab point that also cancels. On a
+// narrow screen the list spans the full width, so "far outside
+// the list" sideways is off-screen and unreachable; a long
+// sideways drag is the touch cancel gesture there.
+export const DRAG_CANCEL_OFFSET_X_PX = 140;
+
+export function isDragCancelOffset(deltaX) {
+  return Number.isFinite(deltaX) &&
+    Math.abs(deltaX) > DRAG_CANCEL_OFFSET_X_PX;
+}
+
+export function isOutsideDropZone(clientX, clientY, zone) {
+  if (!zone || !Number.isFinite(clientX) || !Number.isFinite(clientY)) {
+    return true;
+  }
+  return clientX < zone.left || clientX > zone.right ||
+    clientY < zone.top || clientY > zone.bottom;
+}
+
 function wireRuleDrag(list, state, handlers) {
   if (state.selectMode || state.editLocked ||
       typeof handlers.move !== "function") {
@@ -892,30 +975,50 @@ function wireRuleDrag(list, state, handlers) {
   }
   let session = null;
 
+  // commit=true is a pointerup drop; anything else (Esc, pointer
+  // cancel, window blur, capture loss, release outside the list)
+  // cancels with no mutation. handlers.dragStart/dragEnd bracket
+  // the whole gesture (from pointerdown, so a re-render between
+  // press and the drag threshold cannot kill it either): the
+  // caller queues renders while dragging and flushes on dragEnd.
+  // dragEnd(true) means an active drag was cancelled, so the
+  // caller can tell the user the order did not change; a plain
+  // click on the handle (never active) reports no cancellation.
   const finish = (commit) => {
     if (!session) return;
-    const { row, handle, indicator, id, visibleIds, slot, active } = session;
+    const { row, handle, indicator, id, visibleIds, slot, active, outside } =
+      session;
     session = null;
     handle.removeEventListener("pointermove", onPointerMove);
     handle.removeEventListener("pointerup", onPointerUp);
     handle.removeEventListener("pointercancel", onPointerCancel);
+    handle.removeEventListener("lostpointercapture", onPointerCancel);
+    document.removeEventListener("pointerup", onPointerUp);
+    document.removeEventListener("pointercancel", onPointerCancel);
     document.removeEventListener("keydown", onKeyDown, true);
-    row.classList.remove("is-dragging");
+    window.removeEventListener("blur", onWindowBlur);
+    row.classList.remove("is-dragging", "is-drag-cancel");
     row.style.transform = "";
     list.classList.remove("rs-drag-active");
     indicator?.remove();
-    if (!commit || !active || slot === null || !row.isConnected) return;
-    const finalIndex = resolveDropIndex(
-      state.draft.rules, id, visibleIds, slot
+    const dropped = Boolean(
+      commit && active && !outside && slot !== null && row.isConnected
     );
-    if (finalIndex !== null) handlers.move(id, finalIndex);
+    if (dropped) {
+      const finalIndex = resolveDropIndex(
+        state.draft.rules, id, visibleIds, slot
+      );
+      if (finalIndex !== null) handlers.move(id, finalIndex);
+    }
+    handlers.dragEnd?.(Boolean(active && !dropped));
   };
 
   const onPointerMove = (event) => {
     if (!session || event.pointerId !== session.pointerId) return;
     if (!session.row.isConnected) {
-      // A re-render replaced the list mid-drag; abort cleanly
-      // instead of committing against stale geometry.
+      // The row left the document despite the render gate (e.g. a
+      // dialog replaced the workspace): abort cleanly instead of
+      // committing against stale geometry.
       finish(false);
       return;
     }
@@ -946,10 +1049,27 @@ function wireRuleDrag(list, state, handlers) {
     if (event.clientY < 56) window.scrollBy(0, -14);
     else if (event.clientY > window.innerHeight - 56) window.scrollBy(0, 14);
     session.row.style.transform = `translateY(${dy}px)`;
-    const yInList = event.clientY - list.getBoundingClientRect().top;
-    const slot = dropSlotIndex(session.rects, yInList);
-    session.slot = slot;
+    const listRect = list.getBoundingClientRect();
     const rects = session.rects;
+    // Far outside the list the drop cancels: hide the indicator
+    // and fade the row so the cancel state is visible before the
+    // release, and clear the slot so nothing can clamp-commit.
+    const zone = dropZoneFor(
+      listRect,
+      rects[0].top,
+      rects[rects.length - 1].top + rects[rects.length - 1].height
+    );
+    session.outside = isOutsideDropZone(event.clientX, event.clientY, zone) ||
+      isDragCancelOffset(event.clientX - session.startX);
+    session.row.classList.toggle("is-drag-cancel", session.outside);
+    session.indicator.classList.toggle("is-cancel", session.outside);
+    if (session.outside) {
+      session.slot = null;
+      return;
+    }
+    const yInList = event.clientY - listRect.top;
+    const slot = dropSlotIndex(rects, yInList);
+    session.slot = slot;
     const boundary = slot < rects.length
       ? rects[slot].top
       : rects[rects.length - 1].top + rects[rects.length - 1].height;
@@ -967,8 +1087,9 @@ function wireRuleDrag(list, state, handlers) {
   const onPointerCancel = (event) => {
     if (session && event.pointerId === session.pointerId) finish(false);
   };
+  const onWindowBlur = () => finish(false);
   const onKeyDown = (event) => {
-    if (event.key === "Escape" && session?.active) {
+    if (event.key === "Escape" && session) {
       event.preventDefault();
       event.stopPropagation();
       finish(false);
@@ -990,23 +1111,34 @@ function wireRuleDrag(list, state, handlers) {
       visibleIds: rows.map((entry) => entry.dataset.ruleId),
       handle,
       pointerId: event.pointerId,
+      startX: event.clientX,
       startY: event.clientY,
       startScrollY: window.scrollY,
       active: false,
+      outside: false,
       slot: null,
       rects: null,
       indicator: null
     };
     event.preventDefault();
+    // Queue renders from the press, not the threshold: a rebuild
+    // in between would replace the row under the pointer.
+    handlers.dragStart?.();
     try {
       handle.setPointerCapture(event.pointerId);
     } catch {
       // Capture is an optimisation; move/up still land on the
-      // handle while the pointer stays over the row.
+      // handle while the pointer stays over the row, and the
+      // document-level up/cancel listeners below catch a release
+      // outside it.
     }
     handle.addEventListener("pointermove", onPointerMove);
     handle.addEventListener("pointerup", onPointerUp);
     handle.addEventListener("pointercancel", onPointerCancel);
+    handle.addEventListener("lostpointercapture", onPointerCancel);
+    document.addEventListener("pointerup", onPointerUp);
+    document.addEventListener("pointercancel", onPointerCancel);
     document.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("blur", onWindowBlur);
   });
 }

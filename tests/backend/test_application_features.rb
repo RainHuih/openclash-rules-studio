@@ -576,6 +576,30 @@ class ApplicationFeaturesTest < Minitest::Test
     assert_empty refreshed
   end
 
+  # M-B2: "." / ".." are refused at the refresh entry even when
+  # a draft/live config carries such a provider name -- they are
+  # dot segments in the controller URL, not refreshable names.
+  def test_provider_refresh_rejects_dot_segment_names
+    snapshot = OpenclashRulesStudio::FileEditor.new(@rules_path, @filters_path).load
+    draft = snapshot.to_draft
+    draft["providers"] += [
+      { "name" => ".", "type" => "http", "behavior" => "domain",
+        "url" => "https://example.com/dot.yaml" },
+      { "name" => "..", "type" => "http", "behavior" => "domain",
+        "url" => "https://example.com/dotdot.yaml" }
+    ]
+    @store.save(draft, snapshot.digest)
+    refreshed = stub_mihomo_refresh({ "ok" => true, "status" => 204 })
+
+    [".", ".."].each do |name|
+      error = assert_raises(OpenclashRulesStudio::Conflict, name) do
+        @application.provider_refresh({ "name" => name })
+      end
+      assert_equal "invalid_provider_name", error.code, name
+    end
+    assert_empty refreshed
+  end
+
   def test_provider_refresh_surfaces_controller_error_code
     stub_mihomo_refresh(
       { "ok" => false, "code" => "controller_unavailable", "status" => nil,
@@ -653,6 +677,100 @@ class ApplicationFeaturesTest < Minitest::Test
     assert_equal "unavailable", result["status"]
     assert_equal "", result["notes"]
     assert_equal false, result["notes_truncated"]
+  end
+
+  # M-B3: the direct Net::HTTP route streams under the same
+  # 1 MiB cap as the proxy curl route and a total monotonic
+  # deadline, instead of buffering response.body unbounded.
+  def stub_direct_release_fetch(code, chunks, captured = {})
+    response = Struct.new(:code, :chunks) do
+      def read_body
+        chunks.each { |chunk| yield chunk }
+      end
+    end.new(code.to_s, chunks)
+    http = Object.new
+    http.define_singleton_method(:read_timeout=) do |value|
+      captured[:read_timeout] = value
+    end
+    http.define_singleton_method(:request) do |request, &block|
+      captured[:request] = request
+      block.call(response)
+      response
+    end
+    fake_start = lambda do |*_args, **_kwargs, &block|
+      block.call(http)
+    end
+    fake_start
+  end
+
+  def test_check_update_direct_fetch_streams_within_cap
+    release = { "tag_name" => "v99.0.0", "body" => "notes", "assets" => [] }
+    json = JSON.generate(release)
+    captured = {}
+    @application.define_singleton_method(:proxy_latest_release_json) { nil }
+    Net::HTTP.stub(:start,
+                   stub_direct_release_fetch(200, [json[0, 10], json[10..-1]],
+                                             captured)) do
+      code, body = @application.fetch_latest_release_json
+      assert_equal 200, code
+      assert_equal json, body
+    end
+    # Remaining-deadline read timeout was applied (<= total).
+    assert_operator captured[:read_timeout], :<=,
+                    OpenclashRulesStudio::Application::MAX_RELEASE_FETCH_SECONDS
+    assert_operator captured[:read_timeout], :>, 0
+  end
+
+  def test_check_update_direct_fetch_rejects_oversized_body
+    cap = OpenclashRulesStudio::Application::MAX_RELEASE_JSON_BYTES
+    assert_equal 1024 * 1024, cap
+    chunks = ["x" * (cap / 2), "x" * (cap / 2), "x"]
+    @application.define_singleton_method(:proxy_latest_release_json) { nil }
+    Net::HTTP.stub(:start, stub_direct_release_fetch(200, chunks)) do
+      error = assert_raises(
+        OpenclashRulesStudio::Application::ReleaseFetchLimit
+      ) { @application.fetch_latest_release_json }
+      assert_includes error.message, "size limit"
+    end
+
+    # Exactly at the cap is allowed.
+    Net::HTTP.stub(:start,
+                   stub_direct_release_fetch(200, ["x" * (cap / 2),
+                                                   "x" * (cap / 2)])) do
+      code, body = @application.fetch_latest_release_json
+      assert_equal 200, code
+      assert_equal cap, body.bytesize
+    end
+  end
+
+  def test_check_update_direct_fetch_deadline_bounds_slow_trickle
+    times = [0.0, 0.0, 100.0]
+    @application.define_singleton_method(:monotonic_now) do
+      times.length > 1 ? times.shift : times.first
+    end
+    @application.define_singleton_method(:proxy_latest_release_json) { nil }
+    Net::HTTP.stub(:start,
+                   stub_direct_release_fetch(200, ["{}", "{}", "{}"])) do
+      error = assert_raises(
+        OpenclashRulesStudio::Application::ReleaseFetchLimit
+      ) { @application.fetch_latest_release_json }
+      assert_includes error.message, "deadline"
+    end
+  end
+
+  def test_check_update_oversized_direct_falls_back_to_proxy
+    cap = OpenclashRulesStudio::Application::MAX_RELEASE_JSON_BYTES
+    release = { "tag_name" => "v99.0.0", "body" => "via proxy",
+                "assets" => [] }
+    @application.define_singleton_method(:proxy_latest_release_json) do
+      [200, JSON.generate(release)]
+    end
+    Net::HTTP.stub(:start,
+                   stub_direct_release_fetch(200, ["x" * (cap + 1)])) do
+      result = @application.check_update
+      assert_equal "update_available", result["status"]
+      assert_equal "via proxy", result["notes"]
+    end
   end
 
   private

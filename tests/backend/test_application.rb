@@ -194,6 +194,71 @@ class ApplicationTest < Minitest::Test
     assert_equal "invalid_draft_shape", error.code
   end
 
+  # B1: a draft cannot even store a provider with an unsafe
+  # path/format/type for a later provider search to read.
+  def test_save_draft_rejects_unsafe_provider_fields
+    application, _store, _tmpdir = build_application
+    base = {"name" => "P", "type" => "file", "behavior" => "domain",
+            "format" => "yaml", "path" => "./rule_provider/P.yaml",
+            "extra" => {}}
+    cases = {
+      "invalid_provider_path" => [
+        base.merge("path" => "./config.yaml"),
+        base.merge("path" => "./custom/P.yaml"),
+        base.merge("path" => "./rule_provider/sub/P.yaml"),
+        base.merge("path" => "./rule_provider/P.json"),
+        base.merge("path" => "../P.yaml"),
+        base.merge("path" => "/etc/openclash/config.yaml"),
+        base.merge("type" => "inline", "path" => "./config.yaml",
+                   "payload" => ["example.com"])
+      ],
+      "invalid_provider_type" => [
+        base.merge("type" => "evil"),
+        base.merge("type" => ""),
+        base.merge("type" => 42)
+      ],
+      "invalid_format" => [
+        base.merge("format" => "evil"),
+        base.merge("format" => ["yaml"])
+      ]
+    }
+    cases.each do |code, providers|
+      providers.each do |provider|
+        draft = {"rules" => [], "providers" => [provider],
+                 "fake_ip_filters" => []}
+        error = assert_raises(OpenclashRulesStudio::Conflict,
+                              provider.inspect) do
+          application.save_draft(
+            {"revision" => nil, "base_digest" => "digest-1", "draft" => draft}
+          )
+        end
+        assert_equal code, error.code, provider.inspect
+      end
+    end
+  end
+
+  def test_save_draft_accepts_legitimate_provider_fields
+    application, _store, _tmpdir = build_application
+    providers = [
+      {"name" => "Text", "type" => "http", "behavior" => "domain",
+       "format" => "text", "url" => "https://example.com/list.txt",
+       "path" => "./rule_provider/Text.txt", "extra" => {}},
+      {"name" => "Proxy", "type" => "file", "behavior" => "domain",
+       "path" => "/etc/openclash/proxy_provider/Proxy.yml", "extra" => {}},
+      {"name" => "Inline", "type" => "inline", "behavior" => "domain",
+       "payload" => ["example.com"], "extra" => {}},
+      # Absent type/format/path stay saveable (validator gates
+      # apply); _raw is preserved verbatim from the live file.
+      {"name" => "Bare", "extra" => {}},
+      {"name" => "Raw", "extra" => {}, "_raw" => "justastring"}
+    ]
+    draft = {"rules" => [], "providers" => providers, "fake_ip_filters" => []}
+    saved = application.save_draft(
+      {"revision" => nil, "base_digest" => "digest-1", "draft" => draft}
+    )
+    assert_equal providers.length, saved["providers"].length
+  end
+
   # A stored/snapshot draft carrying a non-finite number must not
   # crash state JSON generation.
   def test_public_draft_sanitizes_non_finite_numbers

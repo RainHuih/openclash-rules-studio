@@ -430,4 +430,59 @@ class RuleTesterTest < Minitest::Test
     end
   end
 
+  # B2: the `src` option flips GEOIP/IP-ASN/IP-CIDR/IP-CIDR6 to
+  # the source IP, which the tester does not have: unknown for
+  # domain and IP input alike, in either option order, with or
+  # without no-resolve (no-resolve cannot make it a definite no
+  # for a domain -- the lookup never needed resolution).
+  SRC_RULES = {
+    "GEOIP,CN" => %w[www.example.com 192.0.2.1],
+    "IP-ASN,13335" => %w[www.example.com 192.0.2.1],
+    "IP-CIDR,192.0.2.0/24" => %w[www.example.com 192.0.2.1],
+    "IP-CIDR6,2001:db8::/32" => ["www.example.com", "2001:db8::1"]
+  }.freeze
+  SRC_OPTION_FORMS = ["src", "src,no-resolve", "no-resolve,src", "SRC"].freeze
+
+  def test_src_option_rules_are_unknown_for_domain_and_ip
+    SRC_RULES.each do |rule, inputs|
+      SRC_OPTION_FORMS.each do |options|
+        text = "rules:\n    - #{rule},Proxy,#{options}\n    - MATCH,Fallback\n"
+        inputs.each do |input|
+          result = tester(text).test(input)
+          label = "#{rule},#{options} vs #{input}"
+          assert_equal "Fallback", result["matched"]["target"], label
+          assert_equal ["needs source IP"],
+                       result["preceding_unknowns"].map { |u| u["reason"] },
+                       label
+        end
+      end
+    end
+  end
+
+  def test_src_option_inside_classical_provider_is_unknown
+    SRC_RULES.each do |rule, inputs|
+      SRC_OPTION_FORMS.each do |options|
+        providers = [{ "name" => "ads", "type" => "inline",
+                       "behavior" => "classical",
+                       "payload" => ["#{rule},#{options}"] }]
+        inputs.each do |input|
+          result = ruleset_tester(providers, "/nonexistent").test(input)
+          label = "classical #{rule},#{options} vs #{input}"
+          assert_equal "Fallback", result["matched"]["target"], label
+          assert_equal ["needs source IP"],
+                       result["preceding_unknowns"].map { |u| u["reason"] },
+                       label
+        end
+      end
+    end
+  end
+
+  # Without src the same rules keep their destination verdicts.
+  def test_ip_rules_without_src_still_match_destination
+    text = "rules:\n    - IP-CIDR,192.0.2.0/24,Proxy\n    - MATCH,Fallback\n"
+    assert_equal "Proxy", tester(text).test("192.0.2.1")["matched"]["target"]
+    text = "rules:\n    - IP-CIDR6,2001:db8::/32,Proxy\n    - MATCH,Fallback\n"
+    assert_equal "Proxy", tester(text).test("2001:db8::1")["matched"]["target"]
+  end
+
 end

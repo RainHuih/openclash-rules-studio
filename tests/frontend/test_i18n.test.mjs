@@ -183,3 +183,93 @@ test("providers/tester/about strings follow the selected language", () => {
   }
   assert.match(renderProviderRefreshButton({ name: "Example" }), />Refresh<\/button>/);
 });
+
+test("M-F4: backups/filters/library/review strings follow language", async () => {
+  const { backupDiffSummary } = await import(
+    "../../package/luci-app-openclash-rules-studio/root/www/luci-static/resources/openclash-rules-studio/backups.js"
+  );
+  const { libraryVariants } = await import(
+    "../../package/luci-app-openclash-rules-studio/root/www/luci-static/resources/openclash-rules-studio/library.js"
+  );
+  const { describeError } = await import(
+    "../../package/luci-app-openclash-rules-studio/root/www/luci-static/resources/openclash-rules-studio/review.js"
+  );
+  setLanguage("zh-cn", { persist: false });
+  try {
+    assert.equal(t("backups.title"), "备份");
+    assert.equal(
+      backupDiffSummary({ identical: true }), "与当前配置相同。");
+    assert.equal(
+      backupDiffSummary({
+        identical: false, rules: [{}], providers: [{}, {}], filters: []
+      }),
+      "1 条规则已变更 · 2 个规则集已变更"
+    );
+    assert.equal(t("filters.title"), "Fake-IP 排除项");
+    assert.equal(t("filters.addFilters"), "添加过滤条目");
+    assert.equal(t("library.title"), "blackmatrix7 规则库");
+    assert.equal(t("library.noMatch"), "没有规则集匹配当前过滤。");
+    assert.equal(
+      libraryVariants({ name: "Example", standard_url: "https://example.com/a.yaml" })[0].label,
+      "标准"
+    );
+    assert.equal(t("review.showDiffDetail"), "显示差异详情");
+    assert.match(
+      describeError(Object.assign(new Error("stale"), { code: "stale_draft" })),
+      /重新加载页面/
+    );
+    // Dialog main strings (apply/discard/import/export/provider/rule).
+    assert.equal(t("dialog.apply.title"), "应用修改");
+    assert.equal(t("dialog.apply.confirm"), "确认应用");
+    assert.equal(t("notice.discardConfirm"), "放弃已保存的草稿并重新加载当前配置？");
+    assert.equal(t("dialog.import.title"), "导入草稿？");
+    assert.equal(t("dialog.export.cancelled"), "导出已取消。");
+    assert.equal(t("dialog.provider.add"), "添加规则集");
+    assert.equal(t("dialog.list.addTitle"), "添加规则集（URL）");
+    assert.equal(t("dialog.rule.add"), "添加规则");
+    assert.equal(t("backups.restoreTitle"), "恢复备份？");
+  } finally {
+    setLanguage("en", { persist: false });
+  }
+  // English fallback keeps the original wording.
+  assert.equal(backupDiffSummary({ identical: true }),
+    "Identical to the live configuration.");
+  assert.equal(t("dialog.apply.title"), "Apply changes");
+});
+
+test("M-F4: covered modules route main strings through t()", async () => {
+  const { readFileSync } = await import("node:fs");
+  const read = (name) => readFileSync(
+    new URL(
+      `../../package/luci-app-openclash-rules-studio/root/www/luci-static/resources/openclash-rules-studio/${name}`,
+      import.meta.url
+    ),
+    "utf8"
+  );
+  for (const name of ["backups.js", "filters.js", "library.js", "review.js"]) {
+    const source = read(name);
+    assert.match(source, /from "\.\/i18n\.js\?v=0\.1\.1-r23\.2"/, name);
+    assert.match(source, /\bt\("/, name);
+  }
+  const app = read("app.js");
+  for (const key of [
+    "dialog.apply.title", "dialog.import.title", "dialog.export.cancelled",
+    "dialog.provider.add", "dialog.list.addTitle", "backups.restoreTitle",
+    "filters.promptTitle"
+  ]) {
+    assert.ok(app.includes(`t("${key}"`), key);
+  }
+  // No hard-coded English main strings left in the covered modules.
+  const hardcoded = [
+    "No backups yet", "Loading backups", "Fake-IP exclusions",
+    "No Fake-IP exclusions yet", "Online catalog unavailable",
+    "No rule sets match", "Show diff detail",
+    "No differences between the draft"
+  ];
+  for (const name of ["backups.js", "filters.js", "library.js", "review.js"]) {
+    const source = read(name);
+    for (const text of hardcoded) {
+      assert.ok(!source.includes(text), `${name}: ${text}`);
+    }
+  }
+});

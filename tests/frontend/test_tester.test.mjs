@@ -375,3 +375,49 @@ test("tester shows provider entries in a distinct section; click tests like a ru
     globalThis.document = previousDocument;
   }
 });
+
+test("M-F3: hit-test gate drops stale results after newer input or test", async () => {
+  const { createHitTestGate } = await import(
+    "../../package/luci-app-openclash-rules-studio/root/www/luci-static/resources/openclash-rules-studio/tester.js"
+  );
+  const gate = createHitTestGate();
+  // Typing a newer query invalidates the in-flight test; it is
+  // still the latest begun test, so its arrival clears testing.
+  const first = gate.begin("alpha.example");
+  assert.equal(gate.isCurrent(first), true);
+  assert.equal(gate.inputChanged("beta.example"), true);
+  assert.equal(gate.isCurrent(first), false);
+  assert.equal(gate.isLatest(first), true);
+  // Re-typing the same query does not invalidate.
+  const second = gate.begin("beta.example");
+  assert.equal(gate.inputChanged("beta.example"), false);
+  assert.equal(gate.isCurrent(second), true);
+  // A newer test supersedes: the older arrival must not clear the
+  // newer test's testing flag or overwrite its result.
+  const third = gate.begin("gamma.example");
+  assert.equal(gate.isCurrent(second), false);
+  assert.equal(gate.isLatest(second), false);
+  assert.equal(gate.isCurrent(third), true);
+  assert.equal(gate.isLatest(third), true);
+});
+
+test("M-F3: app wires the gate into queryChanged and runTesterTest", async () => {
+  const { readFileSync } = await import("node:fs");
+  const app = readFileSync(
+    new URL(
+      "../../package/luci-app-openclash-rules-studio/root/www/luci-static/resources/openclash-rules-studio/app.js",
+      import.meta.url
+    ),
+    "utf8"
+  );
+  assert.match(app, /const testerGate = createHitTestGate\(\);/);
+  assert.match(app, /testerGate\.inputChanged\(query\);/);
+  assert.match(app, /const seq = testerGate\.begin\(query\);/);
+  // Stale checks after save and after the request, plus query match.
+  assert.equal(
+    (app.match(/!testerGate\.isCurrent\(seq\) \|\| testerView\.query !== query/g) || []).length,
+    3
+  );
+  // A newer test is no longer blocked by an in-flight one.
+  assert.doesNotMatch(app, /if \(testerView\.testing \|\| editLocked\(\)\) return;/);
+});

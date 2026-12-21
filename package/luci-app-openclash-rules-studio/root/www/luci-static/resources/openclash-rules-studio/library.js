@@ -1,11 +1,14 @@
 import {
   buildRuleListPath,
   findRuleListConflict
-} from "./providers.js?v=0.1.1-r23.1";
+} from "./providers.js?v=0.1.1-r23.2";
+import { t, tn } from "./i18n.js?v=0.1.1-r23.2";
 
 export const LIBRARY_PAGE_SIZE = 20;
 export const LIBRARY_LAYOUT = "single-column";
 export const LIBRARY_CATEGORY_LAYOUT = "equal-grid";
+// LIBRARY_COLUMNS stays the stable English contract; the header
+// renders through these keys.
 export const LIBRARY_COLUMNS = Object.freeze([
   "Select",
   "Rule",
@@ -14,6 +17,14 @@ export const LIBRARY_COLUMNS = Object.freeze([
   "Suggested",
   "Actions"
 ]);
+const LIBRARY_COLUMN_KEYS = Object.freeze({
+  Select: "library.columnSelect",
+  Rule: "library.columnRule",
+  Categories: "library.columnCategories",
+  Path: "library.columnPath",
+  Suggested: "library.columnSuggested",
+  Actions: "library.columnActions"
+});
 
 const SERVICE_TARGETS = [
   [/^direct$/, "DIRECT"],
@@ -141,7 +152,7 @@ export function libraryVariants(item) {
   const variants = [
     {
       id: "standard",
-      label: "Standard",
+      label: t("library.variantStandard"),
       name: item.name,
       url: item.standard_url
     }
@@ -149,7 +160,7 @@ export function libraryVariants(item) {
   if (item.no_resolve_url) {
     variants.push({
       id: "no-resolve",
-      label: "No Resolve",
+      label: t("library.variantNoResolve"),
       name: `${item.name}-NoResolve`,
       url: item.no_resolve_url
     });
@@ -264,10 +275,10 @@ export function renderLibraryWorkspace(state, handlers, view = {}) {
     root.innerHTML = `
       <div class="rs-toolbar">
         <div>
-          <h3 id="rs-library-title">blackmatrix7 Library</h3>
-          <p class="rs-muted">Checking the online rule catalog…</p>
+          <h3 id="rs-library-title">${t("library.title")}</h3>
+          <p class="rs-muted">${t("library.checking")}</p>
         </div>
-        <button class="cbi-button" type="button" disabled>Refresh</button>
+        <button class="cbi-button" type="button" disabled>${t("common.refresh")}</button>
       </div>
       <div class="rs-library-loading" aria-live="polite">
         <span></span><span></span><span></span>
@@ -280,14 +291,14 @@ export function renderLibraryWorkspace(state, handlers, view = {}) {
     root.innerHTML = `
       <div class="rs-toolbar">
         <div>
-          <h3 id="rs-library-title">blackmatrix7 Library</h3>
-          <p class="rs-muted">Online catalog unavailable</p>
+          <h3 id="rs-library-title">${t("library.title")}</h3>
+          <p class="rs-muted">${t("library.unavailable")}</p>
         </div>
-        <button class="cbi-button" type="button" data-refresh>Retry</button>
+        <button class="cbi-button" type="button" data-refresh>${t("common.retry")}</button>
       </div>
       <div class="rs-library-error" role="alert">
-        <strong>The online catalog could not be loaded.</strong>
-        <span>${escapeLibraryHtml(library.error || "Check the router connection and try again.")}</span>
+        <strong>${t("library.loadFailed")}</strong>
+        <span>${escapeLibraryHtml(library.error || t("library.loadFailedHint"))}</span>
       </div>
     `;
     root.querySelector("[data-refresh]").addEventListener("click", handlers.refresh);
@@ -298,37 +309,39 @@ export function renderLibraryWorkspace(state, handlers, view = {}) {
   root.innerHTML = `
     <div class="rs-toolbar">
       <div>
-        <h3 id="rs-library-title">blackmatrix7 Library</h3>
+        <h3 id="rs-library-title">${t("library.title")}</h3>
         <p class="rs-muted">
-          ${items.length} rule sets · checked ${escapeLibraryHtml(catalog?.checked_at || "just now")} ·
-          <a href="${escapeLibraryHtml(librarySourceUrl(catalog?.source_url))}"
-             target="_blank" rel="noopener noreferrer">source</a>
+          ${escapeLibraryHtml(t("library.summary", {
+            count: items.length,
+            checked: catalog?.checked_at || t("provider.justNow")
+          }))}<a href="${escapeLibraryHtml(librarySourceUrl(catalog?.source_url))}"
+             target="_blank" rel="noopener noreferrer">${t("common.source")}</a>
         </p>
       </div>
       <div class="rs-actions">
-        <button class="cbi-button" type="button" data-refresh>Refresh</button>
+        <button class="cbi-button" type="button" data-refresh>${t("common.refresh")}</button>
       </div>
     </div>
     <div class="rs-library-controls">
-      <input class="rs-library-search" type="search" placeholder="Search name, title, or path"
-             aria-label="Search blackmatrix7 rule lists" value="${escapeLibraryHtml(local.query)}">
+      <input class="rs-library-search" type="search" placeholder="${t("library.searchPlaceholder")}"
+             aria-label="${t("library.searchAria")}" value="${escapeLibraryHtml(local.query)}">
     </div>
-    <div class="rs-library-categories" role="group" aria-label="Filter by category"></div>
+    <div class="rs-library-categories" role="group" aria-label="${t("library.filterByCategory")}"></div>
     <div class="rs-library-selection" hidden>
-      <span data-selection-count>0 selected</span>
-      <button class="cbi-button" type="button" data-clear-selection>Clear</button>
-      <button class="cbi-button cbi-button-apply" type="button" data-add-selected>Add selected</button>
+      <span data-selection-count>${t("library.selectedCount", { count: 0 })}</span>
+      <button class="cbi-button" type="button" data-clear-selection>${t("common.clear")}</button>
+      <button class="cbi-button cbi-button-apply" type="button" data-add-selected>${t("library.addSelected")}</button>
     </div>
     <div class="rs-library-result-summary" aria-live="polite"></div>
     <div class="rs-library-columns" aria-hidden="true">
-      ${LIBRARY_COLUMNS.map((label) => `<span>${escapeLibraryHtml(label)}</span>`).join("")}
+      ${LIBRARY_COLUMNS.map((label) => `<span>${escapeLibraryHtml(t(LIBRARY_COLUMN_KEYS[label]))}</span>`).join("")}
     </div>
     <div class="rs-library-grid"></div>
-    <nav class="rs-library-pagination" aria-label="Library pages" hidden>
-      <button class="cbi-button" type="button" data-page-prev>Previous</button>
+    <nav class="rs-library-pagination" aria-label="${t("library.pagesAria")}" hidden>
+      <button class="cbi-button" type="button" data-page-prev>${t("common.previous")}</button>
       <div class="rs-library-page-numbers" data-page-numbers></div>
       <span class="rs-library-page-summary" data-page-summary></span>
-      <button class="cbi-button" type="button" data-page-next>Next</button>
+      <button class="cbi-button" type="button" data-page-next>${t("common.next")}</button>
     </nav>
   `;
 
@@ -352,7 +365,7 @@ export function renderLibraryWorkspace(state, handlers, view = {}) {
   view.selected = local.selected;
 
   const categoryEntries = [
-    { id: "all", label: "All", count: items.length },
+    { id: "all", label: t("library.all"), count: items.length },
     ...asArray(catalog?.categories).map((category) => ({
       id: category.id,
       label: category.label,
@@ -363,8 +376,8 @@ export function renderLibraryWorkspace(state, handlers, view = {}) {
   function updateSelection() {
     const selectedItems = items.filter((item) => local.selected.has(item.id));
     selectionBar.hidden = selectedItems.length === 0;
-    selectionCount.textContent = `${selectedItems.length} selected`;
-    addSelected.textContent = `Add selected (${selectedItems.length})`;
+    selectionCount.textContent = t("library.selectedCount", { count: selectedItems.length });
+    addSelected.textContent = t("library.addSelectedCount", { count: selectedItems.length });
   }
 
   function drawCategories() {
@@ -397,7 +410,7 @@ export function renderLibraryWorkspace(state, handlers, view = {}) {
     pagination.hidden = paged.totalPages <= 1;
     previousPage.disabled = paged.page <= 1;
     nextPage.disabled = paged.page >= paged.totalPages;
-    pageSummary.textContent = `Page ${paged.page} of ${paged.totalPages}`;
+    pageSummary.textContent = t("library.pageOf", { page: paged.page, total: paged.totalPages });
     pageNumbers.replaceChildren();
     libraryPageNumbers(paged.page, paged.totalPages).forEach((entry) => {
       if (entry === "ellipsis") {
@@ -411,7 +424,7 @@ export function renderLibraryWorkspace(state, handlers, view = {}) {
       button.type = "button";
       button.className = "rs-library-page-number";
       button.textContent = String(entry);
-      button.setAttribute("aria-label", `Page ${entry}`);
+      button.setAttribute("aria-label", t("library.pageAria", { page: entry }));
       if (entry === paged.page) button.setAttribute("aria-current", "page");
       button.addEventListener("click", () => goToPage(entry));
       pageNumbers.appendChild(button);
@@ -436,14 +449,18 @@ export function renderLibraryWorkspace(state, handlers, view = {}) {
     const shown = paged.items;
     grid.replaceChildren();
     summary.textContent = paged.totalItems
-      ? `Showing ${paged.start + 1}–${paged.end} of ${paged.totalItems} rule sets · Page ${paged.page} of ${paged.totalPages}`
-      : "0 rule sets";
+      ? t("library.showing", {
+          start: paged.start + 1, end: paged.end,
+          total: paged.totalItems, page: paged.page,
+          totalPages: paged.totalPages
+        })
+      : t("library.showingEmpty");
     drawPagination(paged);
 
     if (!filtered.length) {
       const empty = document.createElement("p");
       empty.className = "rs-empty";
-      empty.textContent = "No rule sets match these filters.";
+      empty.textContent = t("library.noMatch");
       grid.appendChild(empty);
       updateSelection();
       return;
@@ -463,28 +480,28 @@ export function renderLibraryWorkspace(state, handlers, view = {}) {
       const card = document.createElement("article");
       card.className = `rs-library-card${installed ? " is-installed" : ""}`;
       card.innerHTML = `
-        <label class="rs-library-select" title="Select ${escapeLibraryHtml(item.title)}">
+        <label class="rs-library-select" title="${escapeLibraryHtml(t("library.selectAria", { title: item.title || "" }))}">
           <input type="checkbox" ${installed ? "disabled" : ""}
                  ${local.selected.has(item.id) ? "checked" : ""}>
-          <span class="sr-only">Select ${escapeLibraryHtml(item.title)}</span>
+          <span class="sr-only">${escapeLibraryHtml(t("library.selectAria", { title: item.title || "" }))}</span>
         </label>
         <div class="rs-library-card-title">
           <strong>${escapeLibraryHtml(item.title || item.name)}</strong>
           <span>
             <code>${escapeLibraryHtml(item.name)}</code>
-            <small>${variants.length} variant${variants.length === 1 ? "" : "s"}</small>
+            <small>${tn("library.variants", variants.length)}</small>
           </span>
         </div>
         <div class="rs-library-tags">${categoryTags}</div>
         <p class="rs-library-path">${escapeLibraryHtml(item.source_path)}</p>
         <p class="rs-library-card-meta ${recommended ? "" : "is-missing"}">
-          ${recommended ? `Suggested: ${escapeLibraryHtml(recommended)}` : "Target required"}
+          ${recommended ? escapeLibraryHtml(t("library.suggested", { target: recommended })) : t("library.targetRequired")}
         </p>
         <div class="rs-library-card-actions">
-          <span class="rs-library-status">${installed ? "Installed" : partiallyInstalled ? "Partial" : "Available"}</span>
+          <span class="rs-library-status">${installed ? t("common.installed") : partiallyInstalled ? t("common.partial") : t("common.available")}</span>
           <a href="${escapeLibraryHtml(sourceTreeUrl(item))}" target="_blank" rel="noopener noreferrer">GitHub</a>
           <button type="button" class="cbi-button cbi-button-apply" ${installed ? "disabled" : ""}>
-            ${installed ? "Installed" : "Add"}
+            ${installed ? t("common.installed") : t("common.add")}
           </button>
         </div>
       `;

@@ -1,10 +1,11 @@
-import { getLanguage, setLanguage, t } from "./i18n.js?v=0.1.1-r23.1";
-import { request } from "./api.js?v=0.1.1-r23.1";
-import { createInitialState, draftNeedsSave, duplicateProviderName, hasUnsavedWork, isDraftEditAction, reduce } from "./state.js?v=0.1.1-r23.1";
+import { getLanguage, setLanguage, t } from "./i18n.js?v=0.1.1-r23.2";
+import { request } from "./api.js?v=0.1.1-r23.2";
+import { createInitialState, draftNeedsSave, duplicateProviderName, hasUnsavedWork, isDraftEditAction, reduce } from "./state.js?v=0.1.1-r23.2";
 import {
   MAX_IMPORT_BYTES,
   batchDeleteConfirmMessage,
   batchFeedbackMessage,
+  createDragRenderGate,
   exportConfirmMessage,
   exportNotice,
   filterRules,
@@ -12,18 +13,20 @@ import {
   ruleSignature,
   ruleTypeOptions,
   targetOptions
-} from "./rules.js?v=0.1.1-r23.1";
+} from "./rules.js?v=0.1.1-r23.2";
 import {
   buildRuleListPath,
   findRuleListConflict,
   inspectRuleListUrl,
+  liveProviderSignatures,
   providerBehaviorOptions,
   providerChangesFromForm,
   providerFormatOptions,
+  providerRefreshState,
   providerTypeOptions,
   renderProvidersWorkspace
-} from "./providers.js?v=0.1.1-r23.1";
-import { renderFiltersWorkspace } from "./filters.js?v=0.1.1-r23.1";
+} from "./providers.js?v=0.1.1-r23.2";
+import { renderFiltersWorkspace } from "./filters.js?v=0.1.1-r23.2";
 import {
   createLibraryProvider,
   defaultLibraryDownloadProxy,
@@ -33,7 +36,7 @@ import {
   libraryVariants,
   renderLibraryWorkspace,
   suggestLibraryTarget
-} from "./library.js?v=0.1.1-r23.1";
+} from "./library.js?v=0.1.1-r23.2";
 import {
   applyRequestBody,
   canApply,
@@ -47,11 +50,11 @@ import {
   renderApplyReview,
   reviewState,
   syncReviewWithDraft
-} from "./review.js?v=0.1.1-r23.1";
-import { WORKSPACE_TABS, nextTabIndex, shouldLoadLibrary, tabLabel } from "./tabs.js?v=0.1.1-r23.1";
-import { renderAboutWorkspace, shouldAutoCheckUpdate, updateBadgeVisible } from "./about.js?v=0.1.1-r23.1";
-import { normalizeTestResult, renderTesterWorkspace } from "./tester.js?v=0.1.1-r23.1";
-import { backupDiffSummary, formatBackupTime, renderBackupsWorkspace } from "./backups.js?v=0.1.1-r23.1";
+} from "./review.js?v=0.1.1-r23.2";
+import { WORKSPACE_TABS, nextTabIndex, shouldLoadLibrary, tabLabel } from "./tabs.js?v=0.1.1-r23.2";
+import { renderAboutWorkspace, shouldAutoCheckUpdate, updateBadgeVisible } from "./about.js?v=0.1.1-r23.2";
+import { createHitTestGate, normalizeTestResult, renderTesterWorkspace } from "./tester.js?v=0.1.1-r23.2";
+import { backupDiffSummary, formatBackupTime, renderBackupsWorkspace } from "./backups.js?v=0.1.1-r23.2";
 
 const root = document.getElementById("rules-studio");
 const content = document.getElementById("rs-content");
@@ -171,6 +174,25 @@ let testerView = {
 };
 let providerSearchTimer = null;
 let providerSearchSeq = 0;
+// Hit-test sequence gate: typing a newer query (or starting a newer
+// test) invalidates an in-flight test, so its stale result can
+// never overwrite the newer input/result.
+const testerGate = createHitTestGate();
+// Renders requested while a rule drag is active are queued and
+// flushed once when the drag ends, instead of replacing the list
+// (and killing the drag) mid-gesture. Autosave completion and
+// stats/health arrivals all funnel through render(), so gating
+// render() covers them; state itself still updates immediately.
+const dragRenderGate = createDragRenderGate();
+// Live provider baseline for the Refresh gate: name -> signature,
+// captured when a load returns the live config (no saved draft,
+// revision null). Editing a provider afterwards compares against
+// this baseline. Null = baseline unknown (page loaded with a
+// saved draft, whose providers may differ from live in ways the
+// frontend cannot see -- state carries no live provider list), so
+// Refresh stays disabled until an apply/discard reload recaptures
+// the baseline.
+let liveProviderBaseline = null;
 const refreshingProviders = new Set();
 let applyButton = null;
 let discardButton = null;
@@ -272,6 +294,7 @@ function reportError(error) {
 }
 
 function render() {
+  if (!dragRenderGate.request()) return;
   // The rules search input is rebuilt on every render; remember focus
   // and caret so typing in it survives the re-render it triggers.
   const searchWasFocused = document.activeElement?.id === "rs-rule-search";
@@ -375,7 +398,7 @@ function render() {
     content.appendChild(renderProvidersWorkspace(
       { ...state, providerHealth: providerHealthView.rows },
       providerHandlers(),
-      { refreshingProviders }
+      { refreshingProviders, liveProviderSignatures: liveProviderBaseline }
     ));
   } else if (state.activeTab === "library") {
     content.appendChild(renderLibraryWorkspace(state, libraryHandlers(), libraryView));
@@ -515,6 +538,21 @@ async function refreshProvider(name, button) {
     return;
   }
   if (refreshingProviders.has(name)) return;
+  // Refresh acts on the live provider in the core, so a draft-new
+  // or draft-changed provider must not refresh (the button is
+  // disabled with a hint; this guards queued/delegated clicks).
+  const draftProvider = state.draft.providers
+    .find((provider) => provider.name === name);
+  const refreshGate = providerRefreshState(
+    draftProvider, liveProviderBaseline
+  );
+  if (!refreshGate.enabled) {
+    dispatch({
+      type: "notice",
+      notice: { level: "warning", message: refreshGate.hint }
+    });
+    return;
+  }
   if (editLocked()) {
     dispatch({
       type: "notice",
@@ -571,7 +609,15 @@ async function refreshProvider(name, button) {
   }
   await loadProviderHealth();
   refreshingProviders.delete(name);
-  if (button?.isConnected) {
+  // The provider may have been edited while refreshing: only
+  // re-enable in place when it still matches the live baseline;
+  // a newly gated provider re-renders so the hint appears.
+  const current = state.draft.providers
+    .find((provider) => provider.name === name);
+  const stillLive = providerRefreshState(
+    current, liveProviderBaseline
+  ).enabled;
+  if (button?.isConnected && stillLive) {
     button.disabled = false;
     button.removeAttribute("aria-busy");
     button.removeAttribute("data-refreshing");
@@ -628,14 +674,14 @@ async function openBackupDiffDialog(backup) {
   dialog.innerHTML = `
     <div class="rs-dialog-form">
       <header class="rs-dialog-header">
-        <h3>Backup diff</h3>
-        <p class="rs-muted" data-diff-summary role="status" aria-live="polite">Loading diff\u2026</p>
+        <h3>${t("backups.diffTitle")}</h3>
+        <p class="rs-muted" data-diff-summary role="status" aria-live="polite">${t("backups.loadingDiff")}</p>
       </header>
       <div class="rs-dialog-body" aria-live="polite">
         <pre class="rs-backup-diff" data-diff-body hidden></pre>
       </div>
       <footer class="rs-dialog-actions">
-        <button type="button" data-dialog-close class="cbi-button">Close</button>
+        <button type="button" data-dialog-close class="cbi-button">${t("common.close")}</button>
       </footer>
     </div>
   `;
@@ -650,7 +696,10 @@ async function openBackupDiffDialog(backup) {
     });
     const diff = response.data?.diff;
     dialog.querySelector("[data-diff-summary]").textContent =
-      `${formatBackupTime(backup.time)} \u2014 ${backupDiffSummary(diff)} Secrets are redacted.`;
+      t("backups.diffSummary", {
+        time: formatBackupTime(backup.time),
+        summary: backupDiffSummary(diff)
+      });
     const body = dialog.querySelector("[data-diff-body]");
     if (diff?.unified) {
       body.textContent = diff.unified;
@@ -668,24 +717,21 @@ function openBackupRestoreDialog(backup) {
   dialog.innerHTML = `
     <div class="rs-dialog-form">
       <header class="rs-dialog-header">
-        <h3>Restore backup?</h3>
+        <h3>${t("backups.restoreTitle")}</h3>
       </header>
       <div class="rs-dialog-body">
         <p data-restore-text></p>
       </div>
       <footer class="rs-dialog-actions">
-        <button type="button" data-dialog-cancel class="cbi-button">Cancel</button>
-        <button type="button" data-dialog-confirm class="cbi-button cbi-button-apply">Restore</button>
+        <button type="button" data-dialog-cancel class="cbi-button">${t("common.cancel")}</button>
+        <button type="button" data-dialog-confirm class="cbi-button cbi-button-apply">${t("backups.restore")}</button>
       </footer>
     </div>
   `;
   dialog.querySelector("[data-restore-text]").textContent =
-    `The live configuration will be replaced by the backup from ` +
-    `${formatBackupTime(backup.time)}. A fresh backup of the current ` +
-    `configuration is saved first, and the restore rolls back ` +
-    `automatically if validation or reload fails.` +
+    t("backups.restoreText", { time: formatBackupTime(backup.time) }) +
     (state.revision || state.dirty
-      ? " The current draft will be discarded."
+      ? t("backups.restoreDraftDiscarded")
       : "");
   dialog.querySelector("[data-dialog-cancel]").addEventListener("click", () => dialog.close("cancel"));
   dialog.querySelector("[data-dialog-confirm]").addEventListener("click", () => {
@@ -704,7 +750,7 @@ async function restoreBackup(backup) {
   // concurrent restore/apply/edit cannot slip into that window.
   backupsView = { ...backupsView, restoringId: backup.id, result: null };
   review = reviewState({
-    applying: true, phase: "applying", message: "Restoring backup\u2026"
+    applying: true, phase: "applying", message: t("backups.restoringBackup")
   });
   dispatch({ type: "apply-started" });
   clearTimeout(autosaveTimer);
@@ -719,7 +765,7 @@ async function restoreBackup(backup) {
     const response = await request("backup-restore", { id: backup.id }, { base: apiBase, token });
     applyToken = response.data?.token || null;
     if (response.data?.state === "success") {
-      review = reviewState({ phase: "success", message: "Backup restored." });
+      review = reviewState({ phase: "success", message: t("backups.restored") });
     }
   } catch (error) {
     const definitive = Boolean(error?.status && error?.code && error.code !== "request_timeout");
@@ -734,8 +780,9 @@ async function restoreBackup(backup) {
     // Ambiguous outcome: stay locked and let apply-status decide.
     review = reviewState({
       applying: true, phase: "applying",
-      message: `Restore outcome unknown (${describeError(error)}). ` +
-        "Editing stays locked until apply-status confirms the result\u2026"
+      message: t("backups.restoreUnknown", {
+        message: describeError(error)
+      })
     });
     render();
   }
@@ -757,11 +804,9 @@ async function restoreBackup(backup) {
   }
   const message = success
     ? loaded
-      ? "Backup restored."
-      : "Backup restored, but reloading the workspace failed. " +
-        "What is shown may not match the live configuration; " +
-        "reload the page before editing."
-    : failureMessage || "Backup restore failed.";
+      ? t("backups.restored")
+      : t("backups.restoreReloadFailed")
+    : failureMessage || t("backups.restoreFailed");
   backupsView = { ...backupsView, restoringId: null, result: message };
   dispatch({
     type: "notice",
@@ -790,6 +835,9 @@ function providerHandlers() {
 function testerHandlers() {
   return {
     queryChanged: (query) => {
+      // A newer input invalidates any in-flight hit test: its
+      // result describes the old query and must not land.
+      testerGate.inputChanged(query);
       testerView = { ...testerView, query };
       scheduleProviderSearch(query);
     },
@@ -798,19 +846,44 @@ function testerHandlers() {
 }
 
 async function runTesterTest(query) {
-  if (testerView.testing || editLocked()) return;
+  if (editLocked()) return;
+  // A newer test supersedes an in-flight one (entry-row clicks and
+  // Enter stay live while a test runs); the gate drops whichever
+  // response is no longer current.
+  const seq = testerGate.begin(query);
   testerView = { ...testerView, query, testing: true, result: null, error: null };
   render();
+  // Stale arrival: never touch query/result/error. Only clear the
+  // testing flag when no newer test owns it (input moved on), and
+  // re-render so the button leaves its Testing state.
+  const settleStale = () => {
+    if (testerGate.isLatest(seq)) {
+      testerView = { ...testerView, testing: false };
+      render();
+    }
+  };
   try {
     // Test the saved draft (unsaved edits saved first, like
     // validate); with no draft the backend tests the live file.
     await saveDraft();
+    if (!testerGate.isCurrent(seq) || testerView.query !== query) {
+      settleStale();
+      return;
+    }
     const response = await request("test-rule", { input: query }, { base: apiBase, token });
+    if (!testerGate.isCurrent(seq) || testerView.query !== query) {
+      settleStale();
+      return;
+    }
     testerView = {
       ...testerView, query, testing: false,
       result: normalizeTestResult(response.data), error: null
     };
   } catch (error) {
+    if (!testerGate.isCurrent(seq) || testerView.query !== query) {
+      settleStale();
+      return;
+    }
     testerView = {
       ...testerView, query, testing: false,
       result: null, error: describeError(error)
@@ -986,7 +1059,7 @@ function filterHandlers() {
   return {
     edit: (filter) => {
       if (editLocked()) return;
-      const value = window.prompt("Fake-IP filter", filter.value)?.trim();
+      const value = window.prompt(t("filters.promptTitle"), filter.value)?.trim();
       if (!value || value === filter.value) return;
       dispatch({ type: "filter-edited", id: filter.id, value });
     },
@@ -1004,28 +1077,27 @@ function openProviderDialog(provider = null) {
     <form method="dialog" class="rs-dialog-form">
       <header class="rs-dialog-header">
         <h3></h3>
-        <p class="rs-muted">Manage a Provider without creating a routing rule.</p>
+        <p class="rs-muted">${t("dialog.provider.subtitle")}</p>
       </header>
       <div class="rs-dialog-body">
-        <label>Name <input name="name" required></label>
-        <label>Type <select name="type"></select></label>
-        <label>Behavior <select name="behavior"></select></label>
-        <label>Format <select name="format"></select></label>
-        <label>URL or path <input name="url"></label>
+        <label>${t("dialog.provider.name")} <input name="name" required></label>
+        <label>${t("dialog.provider.type")} <select name="type"></select></label>
+        <label>${t("dialog.behavior")} <select name="behavior"></select></label>
+        <label>${t("dialog.format")} <select name="format"></select></label>
+        <label>${t("dialog.provider.urlOrPath")} <input name="url"></label>
         <p class="rs-muted" data-url-redacted-hint hidden>
-          The saved URL contains a hidden token. Editing the URL
-          discards that token; leave it unchanged to keep it.
+          ${t("dialog.provider.urlRedactedHint")}
         </p>
-        <label>Interval <input name="interval" type="number" min="0"></label>
-        <label>Download proxy <select name="proxy"></select></label>
+        <label>${t("dialog.provider.interval")} <input name="interval" type="number" min="0"></label>
+        <label>${t("dialog.downloadProxy")} <select name="proxy"></select></label>
       </div>
       <footer class="rs-dialog-actions">
-        <button type="button" data-dialog-cancel class="cbi-button">Cancel</button>
-        <button value="save" class="cbi-button cbi-button-apply">Save</button>
+        <button type="button" data-dialog-cancel class="cbi-button">${t("common.cancel")}</button>
+        <button value="save" class="cbi-button cbi-button-apply">${t("common.save")}</button>
       </footer>
     </form>
   `;
-  dialog.querySelector("h3").textContent = provider ? "Edit provider" : "Add provider";
+  dialog.querySelector("h3").textContent = provider ? t("dialog.provider.edit") : t("dialog.provider.add");
   // Unknown type/behavior values get a selected "(current)" option,
   // same as format/proxy, instead of silently becoming the first
   // hardcoded option on save.
@@ -1116,10 +1188,10 @@ function appendTargetOptions(target, selected, placeholder = "") {
 
 function appendRulePositionOptions(container) {
   const options = [
-    ["top", "Top"],
-    ["bottom", "Bottom"]
+    ["top", t("dialog.top")],
+    ["bottom", t("dialog.bottom")]
   ];
-  if (state.draft.rules.length) options.push(["before", "Before rule"]);
+  if (state.draft.rules.length) options.push(["before", t("dialog.beforeRule")]);
   options.forEach(([value, label]) => {
     const option = document.createElement("option");
     option.value = value;
@@ -1132,7 +1204,7 @@ function appendBeforeRuleOptions(container) {
   state.draft.rules.forEach((rule) => {
     const option = document.createElement("option");
     option.value = rule.id;
-    option.textContent = `${rule.type} ${rule.payload} → ${rule.target || "No target"}`;
+    option.textContent = `${rule.type} ${rule.payload} → ${rule.target || t("rules.noTarget")}`;
     container.appendChild(option);
   });
 }
@@ -1144,43 +1216,43 @@ function openRuleListDialog() {
   dialog.innerHTML = `
     <form method="dialog" class="rs-dialog-form">
       <header class="rs-dialog-header">
-        <h3>Add rule list (URL)</h3>
-        <p class="rs-muted">The URL creates an HTTP Provider and a RULE-SET rule in one draft action.</p>
+        <h3>${t("dialog.list.addTitle")}</h3>
+        <p class="rs-muted">${t("dialog.list.subtitle")}</p>
       </header>
       <div class="rs-dialog-body">
         <label>
-          Rule list URL
+          ${t("dialog.list.urlLabel")}
           <input name="list-url" type="url" inputmode="url" placeholder="https://example.com/rules.yaml" required>
         </label>
         <div class="rs-field-row">
           <label>
-            Target policy group
+            ${t("dialog.targetGroup")}
             <select name="target" required></select>
           </label>
           <label>
-            Insert position
+            ${t("dialog.insertPosition")}
             <select name="position">
-              <option value="top">Top</option>
-              <option value="bottom">Bottom</option>
-              ${state.draft.rules.length ? '<option value="before">Before rule</option>' : ""}
+              <option value="top">${t("dialog.top")}</option>
+              <option value="bottom">${t("dialog.bottom")}</option>
+              ${state.draft.rules.length ? `<option value="before">${t("dialog.beforeRule")}</option>` : ""}
             </select>
           </label>
         </div>
         <label class="rs-before-rule" hidden>
-          Insert before
+          ${t("dialog.insertBefore")}
           <select name="before-rule"></select>
         </label>
         <div class="rs-source-actions">
-          <button class="cbi-button" type="button" data-test-url>Test URL</button>
-          <span class="rs-form-status" data-test-status>URL test is optional.</span>
+          <button class="cbi-button" type="button" data-test-url>${t("dialog.list.testUrl")}</button>
+          <span class="rs-form-status" data-test-status>${t("dialog.list.testOptional")}</span>
         </div>
         <details class="rs-advanced">
-          <summary>Advanced options</summary>
+          <summary>${t("dialog.advancedOptions")}</summary>
           <div class="rs-advanced-body">
-            <label>Display name <input name="name" required></label>
+            <label>${t("dialog.list.displayName")} <input name="name" required></label>
             <div class="rs-field-row">
               <label>
-                Behavior
+                ${t("dialog.behavior")}
                 <select name="behavior">
                   <option value="classical">classical</option>
                   <option value="domain">domain</option>
@@ -1188,7 +1260,7 @@ function openRuleListDialog() {
                 </select>
               </label>
               <label>
-                Format
+                ${t("dialog.format")}
                 <select name="format">
                   <option value="yaml">yaml</option>
                   <option value="text">text</option>
@@ -1197,11 +1269,11 @@ function openRuleListDialog() {
               </label>
             </div>
             <div class="rs-field-row">
-              <label>Update interval (seconds) <input name="interval" type="number" min="0" value="86400"></label>
-              <label>Download proxy <select name="proxy"></select></label>
+              <label>${t("dialog.intervalSeconds")} <input name="interval" type="number" min="0" value="86400"></label>
+              <label>${t("dialog.downloadProxy")} <select name="proxy"></select></label>
             </div>
             <div class="rs-path-preview">
-              Provider path
+              ${t("dialog.list.providerPath")}
               <code data-path-preview></code>
             </div>
           </div>
@@ -1209,8 +1281,8 @@ function openRuleListDialog() {
         <p class="rs-form-error" data-form-error hidden></p>
       </div>
       <footer class="rs-dialog-actions">
-        <button type="button" data-dialog-cancel class="cbi-button">Cancel</button>
-        <button value="save" class="cbi-button cbi-button-apply">Add to draft</button>
+        <button type="button" data-dialog-cancel class="cbi-button">${t("common.cancel")}</button>
+        <button value="save" class="cbi-button cbi-button-apply">${t("dialog.addToDraft")}</button>
       </footer>
     </form>
   `;
@@ -1235,7 +1307,7 @@ function openRuleListDialog() {
   state.draft.rules.forEach((rule) => {
     const option = document.createElement("option");
     option.value = rule.id;
-    option.textContent = `${rule.type} ${rule.payload} → ${rule.target || "No target"}`;
+    option.textContent = `${rule.type} ${rule.payload} → ${rule.target || t("rules.noTarget")}`;
     beforeInput.appendChild(option);
   });
 
@@ -1282,10 +1354,10 @@ function openRuleListDialog() {
   }
 
   function validateProvider(provider) {
-    if (!provider) return inspectRuleListUrl(urlInput.value).error || "Enter a list URL";
-    if (!provider.name) return "Display name is required";
+    if (!provider) return inspectRuleListUrl(urlInput.value).error || t("dialog.list.enterUrl");
+    if (!provider.name) return t("dialog.list.displayNameRequired");
     if (!/^[A-Za-z0-9._-]+$/.test(provider.path.split("/").pop() || "")) {
-      return "Display name must produce a valid Provider filename";
+      return t("dialog.list.displayNameFilename");
     }
     return findRuleListConflict(provider, state.draft.providers)?.message || "";
   }
@@ -1311,19 +1383,19 @@ function openRuleListDialog() {
       testStatus.dataset.level = "error";
       return;
     }
-    testStatus.textContent = "Testing URL…";
+    testStatus.textContent = t("dialog.list.testingUrl");
     testStatus.dataset.level = "pending";
     try {
       const response = await request("test-provider", { provider }, { base: apiBase, token });
       if (response.data.status === "ok") {
-        testStatus.textContent = `URL valid · ${response.data.rule_count} rules`;
+        testStatus.textContent = t("dialog.list.urlValid", { count: response.data.rule_count });
         testStatus.dataset.level = "success";
       } else {
-        testStatus.textContent = `Test warning: ${response.data.message || "source could not be tested"}`;
+        testStatus.textContent = t("dialog.list.testWarning", { message: response.data.message || t("dialog.list.sourceUntestable") });
         testStatus.dataset.level = "warning";
       }
     } catch (errorObject) {
-      testStatus.textContent = `Test warning: ${errorObject.message}`;
+      testStatus.textContent = t("dialog.list.testWarning", { message: errorObject.message });
       testStatus.dataset.level = "warning";
     }
   });
@@ -1340,12 +1412,12 @@ function openRuleListDialog() {
     }
     if (!targetInput.value) {
       event.preventDefault();
-      showError("Choose a target policy group");
+      showError(t("dialog.chooseTargetGroup"));
       return;
     }
     if (positionInput.value === "before" && !beforeInput.value) {
       event.preventDefault();
-      showError("Choose the rule to insert before");
+      showError(t("dialog.chooseInsertBefore"));
       return;
     }
     dispatch({
@@ -1381,8 +1453,8 @@ function openLibraryItemDialog(item) {
   dialog.innerHTML = `
     <form method="dialog" class="rs-dialog-form">
       <header class="rs-dialog-header">
-        <h3>Add ${escapeLibraryHtml(item.title || item.name)}</h3>
-        <p class="rs-muted">Creates an HTTP Provider and RULE-SET in the current draft.</p>
+        <h3>${escapeLibraryHtml(t("dialog.library.addItem", { title: item.title || item.name }))}</h3>
+        <p class="rs-muted">${t("dialog.library.creates")}</p>
       </header>
       <div class="rs-dialog-body">
         <div class="rs-library-source-summary">
@@ -1391,47 +1463,47 @@ function openLibraryItemDialog(item) {
         </div>
         <div class="rs-field-row">
           <label>
-            Variant
+            ${t("dialog.variant")}
             <select name="variant" required></select>
           </label>
           <label>
-            Target policy group
+            ${t("dialog.targetGroup")}
             <select name="target" required></select>
           </label>
         </div>
         <div class="rs-field-row">
           <label>
-            Insert position
+            ${t("dialog.insertPosition")}
             <select name="position"></select>
           </label>
           <label class="rs-before-rule" hidden>
-            Insert before
+            ${t("dialog.insertBefore")}
             <select name="before-rule"></select>
           </label>
         </div>
         <div class="rs-library-provider-preview">
-          <span>Provider</span>
+          <span>${t("dialog.providerLabel")}</span>
           <strong data-provider-name></strong>
           <code data-provider-path></code>
         </div>
         <details class="rs-advanced">
-          <summary>Download options</summary>
+          <summary>${t("dialog.downloadOptions")}</summary>
           <div class="rs-advanced-body">
             <div class="rs-field-row">
-              <label>Update interval (seconds) <input name="interval" type="number" min="0" value="86400"></label>
-              <label>Download proxy <select name="proxy"></select></label>
+              <label>${t("dialog.intervalSeconds")} <input name="interval" type="number" min="0" value="86400"></label>
+              <label>${t("dialog.downloadProxy")} <select name="proxy"></select></label>
             </div>
           </div>
         </details>
         <div class="rs-source-actions">
-          <button class="cbi-button" type="button" data-test-source>Test source</button>
-          <span class="rs-form-status" data-test-status>Source test is optional.</span>
+          <button class="cbi-button" type="button" data-test-source>${t("dialog.library.testSource")}</button>
+          <span class="rs-form-status" data-test-status>${t("dialog.library.sourceTestOptional")}</span>
         </div>
         <p class="rs-form-error" data-form-error hidden></p>
       </div>
       <footer class="rs-dialog-actions">
-        <button type="button" data-dialog-cancel class="cbi-button">Cancel</button>
-        <button value="save" class="cbi-button cbi-button-apply">Add to draft</button>
+        <button type="button" data-dialog-cancel class="cbi-button">${t("common.cancel")}</button>
+        <button value="save" class="cbi-button cbi-button-apply">${t("dialog.addToDraft")}</button>
       </footer>
     </form>
   `;
@@ -1453,7 +1525,7 @@ function openLibraryItemDialog(item) {
     const installed = isLibraryVariantInstalled(item, variant.id, state.draft.providers);
     const option = document.createElement("option");
     option.value = variant.id;
-    option.textContent = installed ? `${variant.label} (installed)` : variant.label;
+    option.textContent = installed ? t("dialog.library.variantInstalled", { label: variant.label }) : variant.label;
     option.disabled = installed;
     option.selected = variant.id === available.id;
     variantInput.appendChild(option);
@@ -1461,7 +1533,7 @@ function openLibraryItemDialog(item) {
   appendTargetOptions(
     targetInput,
     suggestLibraryTarget(item, state.groups),
-    "Choose a target policy group…"
+    t("dialog.chooseTargetGroupEllipsis")
   );
   appendRulePositionOptions(positionInput);
   appendBeforeRuleOptions(beforeInput);
@@ -1491,16 +1563,18 @@ function openLibraryItemDialog(item) {
 
   dialog.querySelector("[data-test-source]").addEventListener("click", async () => {
     const provider = currentProvider();
-    testStatus.textContent = "Testing source…";
+    testStatus.textContent = t("dialog.library.testingSource");
     testStatus.dataset.level = "pending";
     try {
       const response = await request("test-provider", { provider }, { base: apiBase, token });
       testStatus.textContent = response.data.status === "ok"
-        ? `Source valid · ${response.data.rule_count} rules`
-        : `Warning: ${response.data.message || "source could not be tested"}`;
+        ? t("dialog.library.sourceValid", { count: response.data.rule_count })
+        : t("dialog.library.warning", {
+            message: response.data.message || t("dialog.list.sourceUntestable")
+          });
       testStatus.dataset.level = response.data.status === "ok" ? "success" : "warning";
     } catch (error) {
-      testStatus.textContent = `Warning: ${error.message}`;
+      testStatus.textContent = t("dialog.library.warning", { message: error.message });
       testStatus.dataset.level = "warning";
     }
   });
@@ -1516,13 +1590,13 @@ function openLibraryItemDialog(item) {
     }
     if (!targetInput.value) {
       event.preventDefault();
-      showError("Choose a target policy group");
+      showError(t("dialog.chooseTargetGroup"));
       targetInput.focus();
       return;
     }
     if (positionInput.value === "before" && !beforeInput.value) {
       event.preventDefault();
-      showError("Choose the rule to insert before");
+      showError(t("dialog.chooseInsertBefore"));
       return;
     }
     dispatch({
@@ -1553,30 +1627,30 @@ function openLibraryBatchDialog(items) {
   dialog.innerHTML = `
     <form method="dialog" class="rs-dialog-form">
       <header class="rs-dialog-header">
-        <h3>Add ${items.length} library rules</h3>
-        <p class="rs-muted">Every row needs a target. The selected targets can be changed before adding.</p>
+        <h3>${t("dialog.library.addCount", { count: items.length })}</h3>
+        <p class="rs-muted">${t("dialog.library.batchSubtitle")}</p>
       </header>
       <div class="rs-dialog-body">
         <div class="rs-library-batch-list"></div>
         <div class="rs-field-row">
           <label>
-            Insert position
+            ${t("dialog.insertPosition")}
             <select name="position"></select>
           </label>
           <label class="rs-before-rule" hidden>
-            Insert before
+            ${t("dialog.insertBefore")}
             <select name="before-rule"></select>
           </label>
         </div>
         <div class="rs-field-row">
-          <label>Update interval (seconds) <input name="interval" type="number" min="0" value="86400"></label>
-          <label>Download proxy <select name="proxy"></select></label>
+          <label>${t("dialog.intervalSeconds")} <input name="interval" type="number" min="0" value="86400"></label>
+          <label>${t("dialog.downloadProxy")} <select name="proxy"></select></label>
         </div>
         <p class="rs-form-error" data-form-error hidden></p>
       </div>
       <footer class="rs-dialog-actions">
-        <button type="button" data-dialog-cancel class="cbi-button">Cancel</button>
-        <button value="save" class="cbi-button cbi-button-apply">Add all to draft</button>
+        <button type="button" data-dialog-cancel class="cbi-button">${t("common.cancel")}</button>
+        <button value="save" class="cbi-button cbi-button-apply">${t("dialog.library.addAll")}</button>
       </footer>
     </form>
   `;
@@ -1603,8 +1677,8 @@ function openLibraryBatchDialog(items) {
         <strong>${escapeLibraryHtml(item.title || item.name)}</strong>
         <code>${escapeLibraryHtml(item.source_path)}</code>
       </div>
-      <label>Variant <select data-variant></select></label>
-      <label>Target <select data-target required></select></label>
+      <label>${t("dialog.variant")} <select data-variant></select></label>
+      <label>${t("dialog.target")} <select data-target required></select></label>
       <p class="rs-library-row-error" hidden></p>
     `;
     const variantSelect = row.querySelector("[data-variant]");
@@ -1617,14 +1691,14 @@ function openLibraryBatchDialog(items) {
     if (!variants.length) {
       const option = document.createElement("option");
       option.value = "";
-      option.textContent = "Installed";
+      option.textContent = t("common.installed");
       variantSelect.appendChild(option);
       variantSelect.disabled = true;
     }
     appendTargetOptions(
       row.querySelector("[data-target]"),
       suggestLibraryTarget(item, state.groups),
-      "Choose target…"
+      t("bulk.chooseTarget")
     );
     list.appendChild(row);
     rows.push({ item, row, variantSelect, targetSelect: row.querySelector("[data-target]") });
@@ -1656,12 +1730,12 @@ function openLibraryBatchDialog(items) {
     for (const entry of rows) {
       if (!entry.variantSelect.value) {
         event.preventDefault();
-        showError("This rule has no uninstalled variant", entry.row);
+        showError(t("dialog.library.noUninstalledVariant"), entry.row);
         return;
       }
       if (!entry.targetSelect.value) {
         event.preventDefault();
-        showError("Choose a target policy group for this rule", entry.row);
+        showError(t("dialog.library.chooseTargetForRule"), entry.row);
         entry.targetSelect.focus();
         return;
       }
@@ -1682,7 +1756,7 @@ function openLibraryBatchDialog(items) {
     }
     if (positionInput.value === "before" && !beforeInput.value) {
       event.preventDefault();
-      showError("Choose the rule to insert before");
+      showError(t("dialog.chooseInsertBefore"));
       return;
     }
     dispatch({
@@ -1718,6 +1792,18 @@ function ruleHandlers() {
     toggle: (id) => dispatch({ type: "rule-toggled", id }),
     remove: (id) => dispatch({ type: "rule-deleted", id }),
     move: (id, index) => dispatch({ type: "rule-moved", id, index }),
+    dragStart: () => dragRenderGate.begin(),
+    dragEnd: (cancelled) => {
+      if (cancelled) {
+        dispatch({
+          type: "notice",
+          notice: { level: "warning", message: t("rules.dragCancelled") }
+        });
+      }
+      // Flush the render queued during the drag (autosave/stats/
+      // health arrivals, the drop commit, or the cancel notice).
+      if (dragRenderGate.end()) render();
+    },
     search: (query) => dispatch({ type: "rule-search", query }),
     refresh: () => render(),
     toggleSelectMode: () => {
@@ -1795,7 +1881,7 @@ async function exportDraft() {
   if (!window.confirm(exportConfirmMessage(blob.size, response.data))) {
     dispatch({
       type: "notice",
-      notice: { level: "warning", message: "Export cancelled." }
+      notice: { level: "warning", message: t("dialog.export.cancelled") }
     });
     return;
   }
@@ -1815,7 +1901,7 @@ async function importDraftFile(file) {
   if (file.size > MAX_IMPORT_BYTES) {
     dispatch({
       type: "notice",
-      notice: { level: "error", message: "Import file is too large (1 MiB limit)." }
+      notice: { level: "error", message: t("dialog.import.tooLarge") }
     });
     return;
   }
@@ -1825,7 +1911,7 @@ async function importDraftFile(file) {
   } catch {
     dispatch({
       type: "notice",
-      notice: { level: "error", message: "Import file is not valid JSON." }
+      notice: { level: "error", message: t("dialog.import.invalidJson") }
     });
     return;
   }
@@ -1837,22 +1923,21 @@ async function importDraftFile(file) {
   dialog.innerHTML = `
     <div class="rs-dialog-form">
       <header class="rs-dialog-header">
-        <h3>Import draft?</h3>
+        <h3>${t("dialog.import.title")}</h3>
       </header>
       <div class="rs-dialog-body">
         <p data-import-text></p>
       </div>
       <footer class="rs-dialog-actions">
-        <button type="button" data-dialog-cancel class="cbi-button">Cancel</button>
-        <button type="button" data-dialog-confirm class="cbi-button cbi-button-apply">Replace draft</button>
+        <button type="button" data-dialog-cancel class="cbi-button">${t("common.cancel")}</button>
+        <button type="button" data-dialog-confirm class="cbi-button cbi-button-apply">${t("dialog.import.replace")}</button>
       </footer>
     </div>
   `;
   dialog.querySelector("[data-import-text]").textContent =
-    `This replaces the current draft with ${counts[0]} rules, ` +
-    `${counts[1]} providers and ${counts[2]} Fake-IP filters from ` +
-    `the file. The live configuration is not changed; review and ` +
-    `apply the imported draft when ready.`;
+    t("dialog.import.text", {
+      rules: counts[0], providers: counts[1], filters: counts[2]
+    });
   dialog.querySelector("[data-dialog-cancel]").addEventListener("click", () => dialog.close("cancel"));
   dialog.querySelector("[data-dialog-confirm]").addEventListener("click", () => {
     dialog.close("confirm");
@@ -1916,19 +2001,11 @@ async function performDraftImport(parsed) {
         type: "notice",
         notice: {
           level: "error",
-          message: "Draft import stopped: the draft changed since " +
-            "you confirmed the import (a concurrent autosave or " +
-            "another tab saved first), so nothing was imported. " +
-            (refreshed
-              ? "The latest draft has been reloaded; review it, " +
-                "then retry the import if you still want to " +
-                "replace it."
-              : attemptedRefresh
-                ? "Reloading the latest draft failed; reload the " +
-                  "page before editing or retrying the import."
-                : "Your unsaved edits are still on screen but are " +
-                  "based on the older draft; reload the page to " +
-                  "load the latest draft before retrying the import.")
+          message: refreshed
+            ? t("dialog.import.stoppedRefreshed")
+            : attemptedRefresh
+              ? t("dialog.import.stoppedReloadFailed")
+              : t("dialog.import.stoppedUnsaved")
         }
       });
       return;
@@ -1937,8 +2014,9 @@ async function performDraftImport(parsed) {
       type: "notice",
       notice: {
         level: "error",
-        message: `Draft import failed: ${describeError(failure)} ` +
-          "The current draft was not replaced."
+        message: t("dialog.import.failed", {
+          message: describeError(failure)
+        })
       }
     });
     // The import did not replace the draft, so dirty edits still
@@ -1951,16 +2029,15 @@ async function performDraftImport(parsed) {
     notice: loaded
       ? {
           level: "success",
-          message: `Draft imported (${summary.rules ?? 0} rules, ` +
-            `${summary.providers ?? 0} providers, ` +
-            `${summary.fake_ip_filters ?? 0} Fake-IP filters). ` +
-            "Live configuration unchanged."
+          message: t("dialog.import.imported", {
+            rules: summary.rules ?? 0,
+            providers: summary.providers ?? 0,
+            filters: summary.fake_ip_filters ?? 0
+          })
         }
       : {
           level: "error",
-          message: "Draft imported, but reloading the workspace failed. " +
-            "What is shown may not match the imported draft or the " +
-            "live configuration; reload the page before editing."
+          message: t("dialog.import.importedReloadFailed")
         }
   });
 }
@@ -2124,9 +2201,7 @@ function saveDraft() {
     return Promise.resolve(null);
   }
   if (editLocked()) {
-    return Promise.reject(new Error(
-      "Saving is locked while the current operation finishes"
-    ));
+    return Promise.reject(new Error(t("dialog.savingLocked")));
   }
   const duplicate = duplicateProviderName(state.draft.providers);
   if (duplicate) {
@@ -2184,13 +2259,13 @@ function openApplyDialog() {
   dialog.innerHTML = `
     <div class="rs-dialog-form">
       <header class="rs-dialog-header">
-        <h3>Apply changes</h3>
-        <p class="rs-muted">Validated and previewed automatically. Nothing is applied until you confirm.</p>
+        <h3>${t("dialog.apply.title")}</h3>
+        <p class="rs-muted">${t("dialog.apply.subtitle")}</p>
       </header>
       <div class="rs-dialog-body" data-apply-body aria-live="polite"></div>
       <footer class="rs-dialog-actions">
-        <button type="button" data-apply-cancel class="cbi-button rs-btn rs-btn-ghost">Cancel</button>
-        <button type="button" data-apply-confirm class="cbi-button cbi-button-apply rs-btn rs-btn-primary" disabled>Confirm apply</button>
+        <button type="button" data-apply-cancel class="cbi-button rs-btn rs-btn-ghost">${t("common.cancel")}</button>
+        <button type="button" data-apply-confirm class="cbi-button cbi-button-apply rs-btn rs-btn-primary" disabled>${t("dialog.apply.confirm")}</button>
       </footer>
     </div>
   `;
@@ -2244,7 +2319,7 @@ function applyModalProgress(text) {
 
 async function runApplyChecks(modal) {
   const sequence = reviewGate.next();
-  setApplyModalBody(modal, applyModalProgress("Saving, validating and previewing changes…"));
+  setApplyModalBody(modal, applyModalProgress(t("dialog.apply.checking")));
   try {
     // Save until clean: an autosave already in flight may predate the
     // latest edits.
@@ -2272,9 +2347,9 @@ async function runApplyChecks(modal) {
     modal.phase = blocking ? "blocked" : changed ? "ready" : "empty";
     const nodes = [];
     if (blocking) {
-      nodes.push(applyModalNote("Validation found blocking errors. Fix them before applying.", "error"));
+      nodes.push(applyModalNote(t("dialog.apply.blocking"), "error"));
     } else if (!changed) {
-      nodes.push(applyModalNote("No differences between the draft and the live configuration. Nothing to apply."));
+      nodes.push(applyModalNote(t("dialog.apply.noDifferences")));
     }
     nodes.push(renderApplyReview(review));
     setApplyModalBody(modal, ...nodes);
@@ -2286,7 +2361,7 @@ async function runApplyChecks(modal) {
     modal.phase = "error";
     setApplyModalBody(modal, applyModalNote(describeError(error), "error"));
     modal.confirm.disabled = true;
-    modal.cancel.textContent = "Close";
+    modal.cancel.textContent = t("common.close");
     modal.cancel.focus();
   }
 }
@@ -2296,9 +2371,9 @@ async function confirmApply() {
   if (!modal || modal.phase !== "ready") return;
   modal.phase = "applying";
   modal.confirm.disabled = true;
-  modal.confirm.textContent = "Applying…";
+  modal.confirm.textContent = t("header.applying");
   modal.cancel.disabled = true;
-  const progress = applyModalProgress("Applying…");
+  const progress = applyModalProgress(t("header.applying"));
   modal.body.prepend(progress);
   modal.progress = progress;
   await applyDraft();
@@ -2310,13 +2385,13 @@ async function confirmApply() {
   modal.progress?.remove();
   setApplyModalBody(
     modal,
-    applyModalNote(review.message || (success ? "Applied successfully" : "Apply failed"),
+    applyModalNote(review.message || (success ? t("review.applied") : t("review.applyFailed")),
       success ? "success" : "error")
   );
   modal.confirm.hidden = true;
   modal.confirm.disabled = true;
   modal.cancel.disabled = false;
-  modal.cancel.textContent = "Close";
+  modal.cancel.textContent = t("common.close");
   modal.cancel.focus();
 }
 
@@ -2351,14 +2426,14 @@ async function applyDraft() {
     review = {
       ...review,
       phase: "failed",
-      message: "Draft changed since this preview. Close this dialog and apply again."
+      message: t("dialog.apply.draftChanged")
     };
     render();
     return;
   }
   if (!canApply(review)) return;
   reviewGate.invalidate();
-  review = { ...review, applying: true, phase: "applying", message: "Applying…" };
+  review = { ...review, applying: true, phase: "applying", message: t("header.applying") };
   // Lock editing/saving/discarding for the whole apply so no unsaved edit
   // can be created and then silently dropped by the post-apply reload.
   dispatch({ type: "apply-started" });
@@ -2391,15 +2466,16 @@ async function applyDraft() {
       ...review,
       applying: true,
       phase: "applying",
-      message: `Apply request outcome unknown (${describeError(error)}). ` +
-        "Editing stays locked until apply-status confirms the result…"
+      message: t("dialog.apply.outcomeUnknown", {
+        message: describeError(error)
+      })
     };
     if (applyModal?.progress) applyModal.progress.textContent = review.message;
     render();
   }
   const onProgress = ({ attempt }) => {
     if (applyModal?.progress && attempt % 5 === 0) {
-      applyModal.progress.textContent = `Applying… (${attempt}s)`;
+      applyModal.progress.textContent = t("dialog.apply.applyingSeconds", { seconds: attempt });
     }
   };
   review = await pollApplyUntilTerminal(applyToken, onProgress);
@@ -2423,9 +2499,7 @@ async function applyDraft() {
         }
       : {
           level: "error",
-          message: "Changes applied, but reloading the workspace failed. " +
-            "What is shown may not match the live configuration; " +
-            "reload the page before editing."
+          message: t("dialog.apply.appliedReloadFailed")
         }
   });
   if (review.phase !== "success") resumeAutosaveIfDirty();
@@ -2453,6 +2527,14 @@ async function load() {
     loadedRuleSignatures = new Map(
       state.draft.rules.map((rule) => [rule.id, ruleSignature(rule)])
     );
+    // No saved draft (revision null) means the loaded draft IS the
+    // live config: snapshot its providers as the Refresh baseline.
+    // A saved draft may differ from live, so the baseline is
+    // unknown until apply/discard reloads the live config.
+    liveProviderBaseline = state.revision === null ||
+        state.revision === undefined
+      ? liveProviderSignatures(state.draft.providers)
+      : null;
     const perceived = await perceiveApplyState();
     if (state.activeTab === "rules") loadRuleStats();
     if (state.activeTab === "providers") loadProviderHealth();
@@ -2462,9 +2544,7 @@ async function load() {
     loadFailed = true;
     dispatch({
       type: "error",
-      message: `Failed to load the workspace: ${describeError(error)} ` +
-        "What is shown may not match the live configuration; " +
-        "editing is locked until you reload the page."
+      message: t("dialog.loadFailed", { message: describeError(error) })
     });
     return false;
   }
@@ -2489,7 +2569,7 @@ async function perceiveApplyState() {
       ...review,
       applying: true,
       phase: "applying",
-      message: "An apply operation is already in progress. Editing is locked until it finishes."
+      message: t("dialog.apply.alreadyInProgress")
     });
     dispatch({ type: "apply-started" });
     review = await pollApplyUntilTerminal(status.token || null);
@@ -2505,9 +2585,7 @@ async function perceiveApplyState() {
           }
         : {
             level: "error",
-            message: "The apply finished, but reloading the workspace " +
-              "failed. What is shown may not match the live " +
-              "configuration; reload the page before editing."
+            message: t("dialog.apply.finishedReloadFailed")
           }
     });
     return loaded;
@@ -2517,7 +2595,7 @@ async function perceiveApplyState() {
       notice: {
         level: "error",
         message: status.message ||
-          "An interrupted apply journal is pending; editing is blocked until it is recovered."
+          t("dialog.apply.journalPending")
       }
     });
   }
@@ -2553,9 +2631,7 @@ async function discardDraft() {
       type: "notice",
       notice: {
         level: "error",
-        message: "Draft discarded, but reloading the workspace failed. " +
-          "What is shown may not match the live configuration; " +
-          "reload the page before editing."
+        message: t("dialog.discard.reloadFailed")
       }
     });
   }

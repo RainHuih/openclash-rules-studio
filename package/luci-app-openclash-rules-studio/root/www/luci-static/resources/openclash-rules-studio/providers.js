@@ -1,4 +1,4 @@
-import { t, tn } from "./i18n.js?v=0.1.1-r23.1";
+import { t, tn } from "./i18n.js?v=0.1.1-r23.2";
 
 export const PROVIDER_FORMATS = ["yaml", "text", "mrs"];
 export const PROVIDER_TYPES = ["http", "file", "inline"];
@@ -295,6 +295,116 @@ export function isProviderRefreshing(provider, refreshingProviders) {
   return false;
 }
 
+// --- refresh gate: draft vs live ------------------------------------
+//
+// Refresh reloads the provider as the core knows it (the live
+// config), so it is only meaningful when the draft provider is
+// exactly the live one. A provider added or changed in the draft
+// has no live counterpart to refresh -- refreshing would silently
+// reload the old definition (or fail for a new name) while looking
+// like it refreshed the edited one.
+//
+// The frontend state carries no live provider list, so the caller
+// snapshots a baseline (liveProviderSignatures) whenever a load
+// returns the live config and passes it back in. A null baseline
+// means "unknown" (page loaded with a saved draft): every provider
+// is gated until apply/discard reloads the live config. Omitting
+// the baseline entirely (legacy callers) keeps Refresh enabled.
+
+function stableValue(value) {
+  if (Array.isArray(value)) return value.map(stableValue);
+  if (value && typeof value === "object") {
+    const out = {};
+    Object.keys(value).sort().forEach((key) => {
+      if (value[key] !== undefined) out[key] = stableValue(value[key]);
+    });
+    return out;
+  }
+  return value;
+}
+
+// Comparable fingerprint of a provider definition. The draft-local
+// id is excluded (a deleted-then-re-added identical provider is
+// still the live one); empty payload/extra and a false
+// url_redacted normalize away, interval compares numerically, and
+// a missing format means the dialog default (yaml), so saving an
+// untouched provider through the dialog does not gate it.
+export function providerSignature(provider) {
+  if (!provider || typeof provider !== "object") return "";
+  const { id, ...rest } = provider;
+  const normalized = { ...rest };
+  if (!normalized.format) normalized.format = "yaml";
+  if (Array.isArray(normalized.payload) && !normalized.payload.length) {
+    delete normalized.payload;
+  }
+  if (normalized.extra && typeof normalized.extra === "object" &&
+      !Object.keys(normalized.extra).length) {
+    delete normalized.extra;
+  }
+  if (!normalized.url_redacted) delete normalized.url_redacted;
+  if (normalized.interval !== undefined && normalized.interval !== null &&
+      normalized.interval !== "") {
+    normalized.interval = Number(normalized.interval);
+  }
+  ["name", "url", "path", "proxy"].forEach((key) => {
+    if (typeof normalized[key] === "string") {
+      normalized[key] = normalized[key].trim();
+    }
+  });
+  Object.keys(normalized).forEach((key) => {
+    if (normalized[key] === undefined || normalized[key] === null) {
+      delete normalized[key];
+    }
+  });
+  return JSON.stringify(stableValue(normalized));
+}
+
+// Baseline snapshot: provider name -> signature for a live
+// provider list. Duplicate names keep the first (names are unique
+// in a valid draft; the reducer rejects duplicates).
+export function liveProviderSignatures(providers) {
+  const signatures = new Map();
+  (Array.isArray(providers) ? providers : []).forEach((provider) => {
+    const name = String(provider?.name || "").trim();
+    if (name && !signatures.has(name)) {
+      signatures.set(name, providerSignature(provider));
+    }
+  });
+  return signatures;
+}
+
+// Whether Refresh may run for a draft provider against a baseline
+// (Map from liveProviderSignatures, or null/undefined for unknown).
+// Returns {enabled, reason, hint}: reason is "live" (applied and
+// unchanged), "new" (not in live), "changed" (differs from live),
+// or "unknown" (no baseline). hint is the user-facing explanation
+// for a disabled button ("" when enabled).
+export function providerRefreshState(provider, baseline) {
+  if (!baseline || typeof baseline.get !== "function") {
+    return {
+      enabled: false,
+      reason: "unknown",
+      hint: t("provider.refreshUnknownHint")
+    };
+  }
+  const name = String(provider?.name || "").trim();
+  if (!name || !baseline.has(name)) {
+    return {
+      enabled: false,
+      reason: "new",
+      hint: t("provider.refreshNewHint")
+    };
+  }
+  if (baseline.get(name) !== providerSignature(provider)) {
+    return {
+      enabled: false,
+      reason: "changed",
+      hint: t("provider.refreshChangedHint")
+    };
+  }
+  return { enabled: true, reason: "live", hint: "" };
+}
+
 function resolveRefreshing(provider, options) {
   if (options === true) return true;
   if (!options || typeof options !== "object") return false;
@@ -316,12 +426,27 @@ function resolveRefreshing(provider, options) {
 //     the provider name from data-name.
 export function renderProviderRefreshButton(provider, options = {}) {
   const refreshing = resolveRefreshing(provider, options);
+  // options.refreshGate ({enabled, hint} from providerRefreshState)
+  // disables the button for draft-new/changed providers, with the
+  // reason as title, aria-label suffix, and a visible hint (title
+  // alone is invisible on touch).
+  const gate = options && typeof options === "object"
+    ? options.refreshGate
+    : null;
+  const gated = Boolean(gate && !gate.enabled);
+  const disabled = refreshing || gated;
   const name = provider?.name || "";
   const label = refreshing ? t("provider.refreshing") : t("provider.refresh");
   const spinner = refreshing
     ? '<span class="rs-spinner" aria-hidden="true"></span>'
     : "";
-  return `<button class="cbi-button rs-provider-refresh${refreshing ? " is-refreshing" : ""}" type="button" data-action="refresh-provider" data-name="${escapeHtml(name)}"${refreshing ? ' disabled aria-busy="true" data-refreshing="true"' : ""} aria-label="${escapeHtml(name ? t("provider.refreshAria", { name }) : t("provider.refreshProviderAria"))}">${spinner}${label}</button>`;
+  const aria = name
+    ? t("provider.refreshAria", { name })
+    : t("provider.refreshProviderAria");
+  const hint = gated
+    ? `<span class="rs-provider-refresh-hint">${escapeHtml(t("provider.refreshApplyFirst"))}</span>`
+    : "";
+  return `<button class="cbi-button rs-provider-refresh${refreshing ? " is-refreshing" : ""}" type="button" data-action="refresh-provider" data-name="${escapeHtml(name)}"${disabled ? " disabled" : ""}${refreshing ? ' aria-busy="true" data-refreshing="true"' : ""}${gated ? ` data-refresh-gated="true" title="${escapeHtml(gate.hint || "")}"` : ""} aria-label="${escapeHtml(gated && gate.hint ? `${aria} — ${gate.hint}` : aria)}">${spinner}${label}</button>${hint}`;
 }
 
 // Backward compatible: renderProvider(provider) and
@@ -370,6 +495,18 @@ export function renderProvidersWorkspace(state, handlers, options = {}) {
         ? options
         : options.refreshingProviders)) ??
     state.refreshingProviders;
+  // Refresh gate baseline: options.liveProviderSignatures (a Map,
+  // or null for unknown) or state.liveProviderSignatures. When the
+  // caller provides neither, Refresh stays enabled (legacy).
+  const baselineProvided = Boolean(options &&
+    typeof options === "object" &&
+    "liveProviderSignatures" in options) ||
+    "liveProviderSignatures" in state;
+  const liveBaseline = options &&
+      typeof options === "object" &&
+      "liveProviderSignatures" in options
+    ? options.liveProviderSignatures
+    : state.liveProviderSignatures;
   const root = document.createElement("section");
   root.className = "rs-workspace rs-providers-workspace";
   root.innerHTML = `
@@ -402,7 +539,12 @@ export function renderProvidersWorkspace(state, handlers, options = {}) {
   state.draft.providers.forEach((provider) => {
     const wrapper = document.createElement("div");
     const health = providerHealthLine(healthByName.get(provider.name));
-    wrapper.innerHTML = renderProvider(provider, health, { refreshingProviders });
+    const refreshGate = baselineProvided
+      ? providerRefreshState(provider, liveBaseline)
+      : null;
+    wrapper.innerHTML = renderProvider(provider, health, {
+      refreshingProviders, refreshGate
+    });
     const card = wrapper.firstElementChild;
     // Reuse the Actions cell renderProvider emitted (it already
     // holds the Refresh button); only create one if a future
@@ -420,11 +562,11 @@ export function renderProvidersWorkspace(state, handlers, options = {}) {
         // Local spinner until the handler settles, in case the
         // caller does not re-render with refreshingProviders; a
         // caller that does re-render replaces this node anyway.
-        setRefreshButtonState(refreshButton, provider, true);
+        setRefreshButtonState(refreshButton, provider, true, refreshGate);
         try {
           await handlers.refreshProvider(provider, provider.name);
         } finally {
-          setRefreshButtonState(refreshButton, provider, false);
+          setRefreshButtonState(refreshButton, provider, false, refreshGate);
         }
       });
     }
@@ -451,8 +593,9 @@ export function renderProvidersWorkspace(state, handlers, options = {}) {
   return root;
 }
 
-function setRefreshButtonState(button, provider, refreshing) {
-  button.disabled = refreshing;
+function setRefreshButtonState(button, provider, refreshing, refreshGate = null) {
+  // Settling a refresh must not re-enable a gated provider.
+  button.disabled = refreshing || Boolean(refreshGate && !refreshGate.enabled);
   button.classList?.toggle("is-refreshing", refreshing);
   if (refreshing) {
     button.setAttribute("aria-busy", "true");

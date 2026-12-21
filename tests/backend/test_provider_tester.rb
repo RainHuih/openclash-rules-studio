@@ -304,6 +304,29 @@ class ProviderTesterTest < Minitest::Test
     end
   end
 
+  def test_file_text_provider_under_whitelist_is_accepted
+    Dir.mktmpdir do |tmpdir|
+      root = File.join(tmpdir, "openclash")
+      FileUtils.mkdir_p(File.join(root, "rule_provider"))
+      File.write(File.join(root, "rule_provider", "list.txt"),
+                 "DOMAIN,real.example\n")
+      File.write(File.join(root, "config.yaml"),
+                 "payload:\n  - DOMAIN,secret.example\n")
+      tester = OpenclashRulesStudio::ProviderTester.new(file_root: root)
+      provider = {
+        "name" => "List", "type" => "file", "behavior" => "classical",
+        "format" => "text", "path" => "./rule_provider/list.txt"
+      }
+
+      result = tester.test(provider)
+      assert_equal "ok", result["status"]
+      assert_equal 1, result["rule_count"]
+
+      escaped = tester.test(provider.merge("path" => "./config.yaml"))
+      assert_equal "invalid_provider_path", escaped["code"]
+    end
+  end
+
   # A symlinked provider *directory* must not escape: the allowed
   # dir is anchored at realpath(file_root), not realpath'd through
   # the link itself.

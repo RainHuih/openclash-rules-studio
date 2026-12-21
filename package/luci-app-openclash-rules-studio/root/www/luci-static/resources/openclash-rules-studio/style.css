@@ -398,6 +398,11 @@ body[data-darkmode="false"] .rules-studio {
   pointer-events: none;
 }
 .rs-drop-indicator.is-noop { opacity: 0.25; }
+/* Pointer far outside the list: releasing cancels the drag. The
+   indicator hides and the row fades so the cancel state is visible
+   before the drop (the touch cancel affordance; Esc also cancels). */
+.rs-drop-indicator.is-cancel { opacity: 0; }
+.rs-rule-row.is-dragging.is-drag-cancel { opacity: 0.45; }
 .rs-language-toggle { min-width: 3.2rem; }
 .rs-rule-index {
   display: grid; place-items: center; width: 1.7rem; height: 1.7rem;
@@ -570,6 +575,13 @@ body[data-darkmode="false"] .rules-studio {
   gap: 0.4rem;
 }
 .rs-provider-refresh.is-refreshing { cursor: progress; }
+/* Draft-new/changed provider: Refresh is disabled until applied;
+   the hint sits under the action row (title alone is invisible
+   on touch). */
+.rs-provider-refresh-hint {
+  order: 5; flex-basis: 100%; text-align: right;
+  color: var(--rs-muted); font-size: 0.78rem; white-space: nowrap;
+}
 .rs-spinner {
   width: 0.85em; height: 0.85em; flex: 0 0 auto;
   border-radius: 50%;

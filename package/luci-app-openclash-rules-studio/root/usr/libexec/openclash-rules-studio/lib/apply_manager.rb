@@ -1054,8 +1054,11 @@ module OpenclashRulesStudio
       end
     end
 
+    # Shared encoder: also encodes a bare "." / ".." segment so
+    # dot-segment removal cannot collapse the refresh URL onto
+    # a different controller endpoint.
     def encode_path_segment(value)
-      value.b.gsub(/[^A-Za-z0-9._~-]/) { |byte| format("%%%02X", byte.ord) }
+      Runtime.encode_path_segment(value)
     end
 
     def controller_request(method, path, open_timeout: 2, read_timeout: 3)

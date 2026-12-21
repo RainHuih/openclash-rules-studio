@@ -62,14 +62,15 @@ module OpenclashRulesStudio
     end
 
     def test_file(provider)
-      configured_path = provider["path"].to_s
-      match = configured_path.match(
-        %r{\A(?:/etc/openclash/|\./)(rule_provider|proxy_provider)/([A-Za-z0-9._-]+\.(?:ya?ml|mrs))\z}
-      )
-      unless match
+      # Same whitelist as the validator / draft save / provider
+      # search (ProviderPath): only a single safe filename under
+      # rule_provider/ or proxy_provider/ may be read.
+      parsed_path = ProviderPath.parse(provider["path"])
+      unless parsed_path
         return error("invalid", "invalid_provider_path", "provider path is not allowed")
       end
-      path = File.join(@file_root, match[1], match[2])
+      match = parsed_path
+      path = File.join(@file_root, match[0], match[1])
 
       # The path shape alone is not enough: a symlink inside the
       # provider directory could point anywhere on disk, and the
@@ -82,7 +83,7 @@ module OpenclashRulesStudio
       # symlinked /tmp, so only that part is resolved).
       begin
         real_path = File.realpath(path)
-        allowed_dir = File.join(File.realpath(@file_root), match[1])
+        allowed_dir = File.join(File.realpath(@file_root), match[0])
       rescue SystemCallError
         return error("invalid", "invalid_provider_path", "provider path is not allowed")
       end

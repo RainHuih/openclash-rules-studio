@@ -1,7 +1,40 @@
 // Rule hit tester: enter a domain or IP (optional :port), see the
 // first definite matching rule and its target, plus any earlier
 // rules that could not be evaluated locally (GEOIP, RULE-SET, ...).
-import { t } from "./i18n.js?v=0.1.1-r23.1";
+import { t } from "./i18n.js?v=0.1.1-r23.2";
+
+// Sequence gate for exact hit tests. begin(query) starts a test
+// and returns its sequence; inputChanged(query) records newer
+// input and invalidates an in-flight test whose query no longer
+// matches, so a slow result can never overwrite a newer query or
+// a newer test's result. isLatest(seq) distinguishes "superseded
+// by a newer test" (the newer test owns the testing flag) from
+// "invalidated by typing" (the stale arrival should clear it).
+export function createHitTestGate() {
+  let sequence = 0;
+  let latest = 0;
+  let currentQuery = null;
+  return {
+    begin(query) {
+      sequence += 1;
+      latest = sequence;
+      currentQuery = query;
+      return sequence;
+    },
+    inputChanged(query) {
+      if (query === currentQuery) return false;
+      currentQuery = query;
+      sequence += 1;
+      return true;
+    },
+    isCurrent(candidate) {
+      return candidate === sequence;
+    },
+    isLatest(candidate) {
+      return candidate === latest;
+    }
+  };
+}
 
 export function normalizeTestResult(data) {
   if (!data || typeof data !== "object") return null;

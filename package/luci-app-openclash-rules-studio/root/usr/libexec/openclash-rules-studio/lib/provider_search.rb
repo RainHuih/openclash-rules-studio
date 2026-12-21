@@ -1,4 +1,5 @@
 require_relative "runtime"
+require_relative "redactor"
 require_relative "rule_tester"
 
 module OpenclashRulesStudio
@@ -6,11 +7,20 @@ module OpenclashRulesStudio
   # provider (domain / ipcidr / classical payloads), so the UI can
   # answer "which provider contains something like this?".
   #
-  # Provider files are read through RuleTester#provider_entries:
-  # the same inline/yaml/text parsing, 16 MiB / 200k-entry caps
-  # and realpath symlink safety as RULE-SET evaluation. mrs
-  # binary, missing files and unsupported behaviors are skipped
-  # (counted in skipped_providers), never guessed at.
+  # Provider files are read through RuleTester#provider_entries
+  # in strict mode: the same inline/yaml/text parsing, 16 MiB /
+  # 200k-entry caps and realpath symlink safety as RULE-SET
+  # evaluation, plus the shared ProviderPath whitelist on
+  # type/format/configured path -- search returns entry text, so
+  # it must never read a file outside rule_provider/ or
+  # proxy_provider/ (a crafted draft pointing at the main
+  # config would otherwise be fuzzy-searched back out). mrs
+  # binary, missing files, non-whitelisted providers and
+  # unsupported behaviors are skipped (counted in
+  # skipped_providers), never guessed at. Returned provider
+  # names and entries pass through Redactor.text, so a
+  # credential-shaped entry that does live in a provider file
+  # is masked in the response.
   #
   # Ranking tiers, best first:
   #   0 exact (case-insensitive; a domain entry's "+."/"*."/"."
@@ -30,9 +40,18 @@ module OpenclashRulesStudio
   # are returned, and the edit-distance pass only runs when the
   # cheaper tiers found fewer than MAX_RESULTS rows (tier 5 can
   # never displace a full page of better tiers) over at most
-  # MAX_EDIT_CANDIDATES length-compatible candidates.
-  # "truncated" is true whenever any cap cut the search or the
-  # result list, i.e. more matches may exist than are shown.
+  # MAX_EDIT_CANDIDATES length-compatible candidates. Across
+  # providers, one search reads at most MAX_TOTAL_BYTES in total
+  # (file bytes and inline payload bytes charge the same budget,
+  # mirroring ProviderHealth) and runs at most
+  # MAX_SEARCH_SECONDS on a monotonic clock: the per-provider
+  # 16 MiB cap alone would let 256 providers multiply into
+  # gigabytes of reads and minutes of parsing on the router.
+  # "truncated" is true whenever any cap -- scanned, results,
+  # byte budget or deadline -- cut the search or the result
+  # list, i.e. more matches may exist than are shown, and
+  # providers the budget/deadline never reached count as
+  # skipped.
   class ProviderSearch
     class InvalidQuery < StandardError; end
 
@@ -41,6 +60,14 @@ module OpenclashRulesStudio
     MAX_SCANNED = 200_000
     MAX_PROVIDERS = 256
     MAX_EDIT_CANDIDATES = 20_000
+    # Total bytes read across every provider in one search
+    # (same budget ProviderHealth uses for its report).
+    MAX_TOTAL_BYTES = 32 * 1024 * 1024
+    # Monotonic wall budget for one search, loading included.
+    # A single provider parse cannot be interrupted mid-file,
+    # which is what the byte budget bounds; the deadline stops
+    # the search from starting (or continuing) work past it.
+    MAX_SEARCH_SECONDS = 5.0
     # Entries longer than this (a giant classical regex line) are
     # not searched; the search reports truncated instead.
     MAX_ENTRY_LENGTH = 4_096
@@ -49,9 +76,17 @@ module OpenclashRulesStudio
     # worse than the current top MAX_RESULTS can never re-enter.
     MATCH_BUFFER_LIMIT = 1_000
 
-    def initialize(providers, file_root: RuleTester::DEFAULT_FILE_ROOT)
+    # max_total_bytes / max_seconds / clock are injectable so
+    # tests can exercise the budget and deadline without writing
+    # tens of megabytes or sleeping; production uses defaults.
+    def initialize(providers, file_root: RuleTester::DEFAULT_FILE_ROOT,
+                   max_total_bytes: MAX_TOTAL_BYTES,
+                   max_seconds: MAX_SEARCH_SECONDS, clock: nil)
       @providers = unique_providers(providers)
       @file_root = file_root
+      @max_total_bytes = [max_total_bytes.to_i, 0].max
+      @max_seconds = max_seconds.nil? ? nil : [max_seconds.to_f, 0.0].max
+      @clock = clock || -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
     end
 
     # -> {"query" =>, "results" => [{"provider" =>, "entry" =>,
@@ -71,8 +106,20 @@ module OpenclashRulesStudio
       truncated = @providers.length > MAX_PROVIDERS
       edit_candidates = []
       edit_truncated = false
+      deadline = @max_seconds.nil? ? nil : @clock.call + @max_seconds
+      remaining_bytes = @max_total_bytes
+      capped_providers = @providers.first(MAX_PROVIDERS)
 
-      @providers.first(MAX_PROVIDERS).each_with_index do |provider, provider_index|
+      capped_providers.each_with_index do |provider, provider_index|
+        # Budget/deadline gate before starting another provider:
+        # whatever was not reached is skipped, and the search is
+        # truncated -- more matches may exist in it.
+        if remaining_bytes <= 0 || deadline_exceeded?(deadline)
+          truncated = true
+          skipped += capped_providers.length - provider_index
+          break
+        end
+
         name = provider["name"].to_s
         behavior = provider["behavior"].to_s.strip.downcase
         unless BEHAVIORS.include?(behavior)
@@ -82,17 +129,34 @@ module OpenclashRulesStudio
         # One tester per provider: its entry cache then dies with
         # the provider instead of retaining every provider file
         # searched (256 x up to 16 MiB) for the whole request.
+        # Strict mode + the remaining byte budget: a file bigger
+        # than the budget is refused unread (truncated, skipped)
+        # and the search moves on to smaller providers.
         loaded = RuleTester.new([], providers: [provider], file_root: @file_root)
-                           .provider_entries(name)
+                           .provider_entries(name, strict: true,
+                                                   max_bytes: remaining_bytes)
         if loaded[:error]
           skipped += 1
+          truncated ||= !!loaded[:truncated]
           next
         end
+        remaining_bytes -= loaded[:bytes].to_i
         truncated ||= !!loaded[:truncated]
 
+        stop = false
         loaded[:entries].each do |entry|
           if scanned >= MAX_SCANNED
             truncated = true
+            stop = true
+            break
+          end
+          # Periodic deadline check: clock reads per entry would
+          # tax the common case, every 1024 entries is ample
+          # granularity against a seconds-scale budget.
+          if (scanned % 1_024).zero? && scanned.positive? &&
+             deadline_exceeded?(deadline)
+            truncated = true
+            stop = true
             break
           end
           scanned += 1
@@ -118,16 +182,20 @@ module OpenclashRulesStudio
           end
         end
 
-        if scanned >= MAX_SCANNED &&
-           provider_index < [@providers.length, MAX_PROVIDERS].min - 1
-          truncated = true
+        if stop
+          # Providers after this one were never reached.
+          skipped += capped_providers.length - provider_index - 1
           break
         end
       end
 
       if total_matches < MAX_RESULTS && needle_norm.length >= 4
         truncated ||= edit_truncated
-        edit_candidates.each do |name, entry, behavior, normalized_forms|
+        edit_candidates.each_with_index do |(name, entry, behavior, normalized_forms), index|
+          if (index % 1_024).zero? && deadline_exceeded?(deadline)
+            truncated = true
+            break
+          end
           key = [name, entry]
           next if seen[key]
           next unless normalized_forms.any? do |form|
@@ -143,7 +211,14 @@ module OpenclashRulesStudio
 
       {
         "query" => query,
-        "results" => trim_matches(matches).map { |_key, result| result },
+        # Redact only the rows actually returned (at most
+        # MAX_RESULTS), not every match examined on the way.
+        "results" => trim_matches(matches).map do |_key, result|
+          result.merge(
+            "provider" => Redactor.text(result["provider"]),
+            "entry" => Redactor.text(result["entry"])
+          )
+        end,
         "truncated" => truncated || total_matches > MAX_RESULTS,
         "scanned" => scanned,
         "skipped_providers" => skipped
@@ -186,6 +261,10 @@ module OpenclashRulesStudio
         by_name[name] = provider
       end
       order.map { |name| by_name[name] }
+    end
+
+    def deadline_exceeded?(deadline)
+      !deadline.nil? && @clock.call >= deadline
     end
 
     def match_row(tier, name, entry, behavior)

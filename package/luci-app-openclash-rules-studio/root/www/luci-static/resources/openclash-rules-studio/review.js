@@ -1,3 +1,5 @@
+import { t } from "./i18n.js?v=0.1.1-r23.2";
+
 function list(value) {
   return Array.isArray(value) ? value : [];
 }
@@ -142,7 +144,9 @@ export async function previewFindings(preview, validateSource) {
       level: "error",
       path: "draft",
       code: "validation_unavailable",
-      message: `Validation could not be refreshed after preview (${describeError(error)}); validate or preview again before applying`
+      message: t("review.validationUnavailable", {
+        message: describeError(error)
+      })
     }];
   }
 }
@@ -151,17 +155,17 @@ export async function previewFindings(preview, validateSource) {
 // matches the live configuration, so point at the recovery path instead
 // of leaving a dead-end message.
 export function describeError(error) {
-  const message = error?.message || String(error || "Request failed");
+  const message = error?.message || String(error || t("review.requestFailed"));
   if (error?.code === "stale_draft") {
-    return `${message}. Reload the page to load the latest draft, then apply again.`;
+    return t("review.staleDraft", { message });
   }
   if (error?.code === "preview_stale") {
     // Also the stale-cached-JS case: an old bundle that does not send
     // preview_revision gets this on every apply until refreshed.
-    return `${message}. If this keeps happening after previewing, refresh the page to load the latest Rules Studio scripts.`;
+    return t("review.describePreviewStale", { message });
   }
   if (error?.code === "apply_in_progress" || error?.code === "journal_pending") {
-    return `${message}. Reload the page to see the current apply state.`;
+    return t("review.describeApplyInProgress", { message });
   }
   return message;
 }
@@ -225,16 +229,16 @@ export async function pollApply(
       } else {
         unconfirmed += 1;
         lastUnconfirmed = foreign
-          ? "status belonged to a different apply operation"
+          ? t("review.pollReasonForeign")
           : latest?.state
-            ? `status stayed "${latest.state}"`
-            : "status carried no state";
+            ? t("review.pollReasonState", { state: latest.state })
+            : t("review.pollReasonNoState");
       }
       onProgress?.({ attempt, status: latest });
     } catch (error) {
       lastError = error;
       unconfirmed += 1;
-      lastUnconfirmed = `status checks kept failing (${describeError(error)})`;
+      lastUnconfirmed = t("review.pollReasonChecksFailed", { message: describeError(error) });
       onProgress?.({ attempt, error });
     }
     if (delayMs > 0 && attempt < maxAttempts) {
@@ -248,10 +252,12 @@ export async function pollApply(
     applying: true,
     dirty: false,
     message: lastError
-      ? `Apply is still in progress; the last status check failed (${describeError(lastError)}). Still checking…`
+      ? t("review.pollLastCheckFailed", { message: describeError(lastError) })
       : unconfirmed > 0
-        ? `Apply outcome not confirmed yet: ${lastUnconfirmed} for ${unconfirmed} consecutive checks. Editing stays locked; still checking…`
-        : "Apply is still in progress. Still checking…"
+        ? t("review.pollUnconfirmed", {
+            reason: lastUnconfirmed, count: unconfirmed
+          })
+        : t("review.pollStillProgress")
   });
 }
 
@@ -275,7 +281,11 @@ export function summarizeDiff(diff = {}) {
   return summary;
 }
 
-const SUMMARY_LABELS = { rules: "Rules", providers: "Providers", filters: "Fake-IP filters" };
+const SUMMARY_LABEL_KEYS = {
+  rules: "review.summaryRules",
+  providers: "review.summaryProviders",
+  filters: "review.summaryFilters"
+};
 
 // Findings + diff detail for the apply confirmation modal (the old
 // Review tab rendering, minus its Validate/Preview/Apply buttons --
@@ -304,13 +314,13 @@ export function renderApplyReview(state) {
       for (const key of ["rules", "providers", "filters"]) {
         const counts = summary[key];
         const parts = [];
-        if (counts.added) parts.push(`+${counts.added} added`);
-        if (counts.removed) parts.push(`-${counts.removed} removed`);
-        if (counts.changed) parts.push(`${counts.changed} changed`);
+        if (counts.added) parts.push(`+${t("review.added", { count: counts.added })}`);
+        if (counts.removed) parts.push(`-${t("review.removed", { count: counts.removed })}`);
+        if (counts.changed) parts.push(t("review.changed", { count: counts.changed }));
         if (!parts.length) continue;
         const item = document.createElement("li");
         const label = document.createElement("strong");
-        label.textContent = SUMMARY_LABELS[key];
+        label.textContent = t(SUMMARY_LABEL_KEYS[key]);
         item.append(label, document.createTextNode(`: ${parts.join(", ")}`));
         listEl.appendChild(item);
       }
@@ -323,7 +333,7 @@ export function renderApplyReview(state) {
       const details = document.createElement("details");
       details.className = "rs-apply-detail";
       const caption = document.createElement("summary");
-      caption.textContent = "Show diff detail";
+      caption.textContent = t("review.showDiffDetail");
       details.appendChild(caption);
       if (reviewChanges.length) {
         const changes = document.createElement("div");
@@ -331,7 +341,12 @@ export function renderApplyReview(state) {
         reviewChanges.forEach((change) => {
           const row = document.createElement("div");
           row.className = `rs-change rs-change-${change.kind}`;
-          row.textContent = `${change.kind.toUpperCase()} ${change.path}: ${change.before || "—"} → ${change.after || "—"}`;
+          const kindKey = {
+            added: "review.kindAdded",
+            removed: "review.kindRemoved",
+            changed: "review.kindChanged"
+          }[change.kind];
+          row.textContent = `${kindKey ? t(kindKey) : String(change.kind || "").toUpperCase()} ${change.path}: ${change.before || "—"} → ${change.after || "—"}`;
           changes.appendChild(row);
         });
         details.appendChild(changes);
@@ -346,7 +361,7 @@ export function renderApplyReview(state) {
     } else if (!hasReviewChanges(state.preview)) {
       const empty = document.createElement("div");
       empty.className = "rs-empty";
-      empty.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 12l2 2 4-5"/><circle cx="12" cy="12" r="9"/></svg><p>No differences between the draft and the live configuration.</p>';
+      empty.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 12l2 2 4-5"/><circle cx="12" cy="12" r="9"/></svg><p>${t("review.noDifferences")}</p>`;
       root.appendChild(empty);
     }
   }
@@ -354,22 +369,23 @@ export function renderApplyReview(state) {
 }
 
 function terminalMessage(status) {
-  if (status.state === "success") return status.message || "Applied successfully";
+  if (status.state === "success") return status.message || t("review.applied");
   if (status.state === "rolled_back") {
     const detail = status.message ? `${status.message} ` : "";
     const code = status.code ? ` (${status.code})` : "";
-    return `Apply failed and was rolled back. ${detail}Backup: ${status.backup_path || "backup path unavailable"}${code}`;
+    return t("review.rolledBack", {
+      detail,
+      backup: status.backup_path || t("review.backupUnavailable"),
+      code
+    });
   }
-  const message = status.message || "Apply failed; review the router backup and logs";
+  const message = status.message || t("review.applyFailedReview");
   const withCode = status.code ? `${message} (${status.code})` : message;
   if (status.journal_pending) {
-    return `${withCode}. The interrupted-apply journal is still pending: ` +
-      "editing and applying stay blocked until it is recovered. " +
-      "Check the source files and restore the backup, or remove " +
-      "apply-journal.json from the rules-studio state directory manually, then reload.";
+    return t("review.journalPending", { message: withCode });
   }
   return status.code === "stale_draft"
-    ? `${withCode}. Reload the page to load the latest draft, then apply again.`
+    ? t("review.staleDraft", { message: withCode })
     : withCode;
 }
 

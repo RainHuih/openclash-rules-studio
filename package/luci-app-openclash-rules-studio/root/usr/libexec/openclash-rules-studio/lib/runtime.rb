@@ -57,6 +57,22 @@ module OpenclashRulesStudio
       "[redacted-url]"
     end
 
+    # Escape one URL path segment (a provider name in the Mihomo
+    # controller API). Unreserved bytes pass through, except that
+    # a segment consisting solely of "." or ".." has its dots
+    # encoded too: left bare, HTTP clients/servers apply
+    # dot-segment removal and "/providers/rules/.." collapses to
+    # "/providers/", a different endpoint than the one intended.
+    # Names merely containing dots ("my.list", "...") are not dot
+    # segments and stay readable.
+    def encode_path_segment(value)
+      segment = value.to_s
+      return "%2E" if segment == "."
+      return "%2E%2E" if segment == ".."
+
+      segment.b.gsub(/[^A-Za-z0-9._~-]/) { |byte| format("%%%02X", byte.ord) }
+    end
+
     # Alias-expansion budget over the Psych AST, mirroring
     # FileEditor.load_yaml: a few hundred bytes of nested anchors
     # must not expand into gigabytes in provider/config parsing.
@@ -832,11 +848,20 @@ unless defined?(Net::HTTP)
       class Request
         attr_reader :method, :path
         attr_reader :headers
+        # Shim-only extension (real Net::HTTP::Get has no such
+        # writer, so callers feature-detect with respond_to?):
+        # cap the response body at this many bytes. curl aborts
+        # the transfer past the cap (--max-filesize) instead of
+        # filling the body tempfile, and an over-cap body is
+        # reported as a transport failure (code 0, empty body),
+        # mirroring the proxy route's capped curl.
+        attr_accessor :max_body_bytes
 
         def initialize(method, path)
           @method = method
           @path = path
           @headers = {}
+          @max_body_bytes = nil
         end
 
         def []=(name, value)
@@ -856,11 +881,35 @@ unless defined?(Net::HTTP)
         end
       end
 
-      Response = Struct.new(:code, :body)
+      # read_body mirrors real Net::HTTPResponse#read_body with a
+      # block: yields the body in chunks so callers can enforce
+      # their own byte/deadline caps while streaming. The shim
+      # has already downloaded to a tempfile (bounded by
+      # --max-time and, when set, --max-filesize), so chunking
+      # here only bounds the caller's retained copy.
+      Response = Struct.new(:code, :body) do
+        def read_body
+          return body unless block_given?
+
+          offset = 0
+          text = body.to_s
+          while offset < text.bytesize
+            chunk = text.byteslice(offset, 65_536)
+            yield chunk
+            offset += chunk.bytesize
+          end
+          body
+        end
+      end
 
       def self.start(host, port, use_ssl:, open_timeout:, read_timeout:)
         yield new(host, port, use_ssl, open_timeout, read_timeout)
       end
+
+      # Writable like real Net::HTTP#read_timeout=, so a caller
+      # with a total deadline can shrink the remaining budget
+      # after connecting; here it becomes curl's --max-time.
+      attr_writer :read_timeout
 
       def initialize(host, port, use_ssl, open_timeout, read_timeout)
         @host = host
@@ -881,7 +930,9 @@ unless defined?(Net::HTTP)
         url = "#{@use_ssl ? "https" : "http"}://#{host}"
         url << ":#{@port}" unless default_port
         url << request.path
-        result = OpenclashRulesStudio::Runtime.command_capture(
+        cap = request.respond_to?(:max_body_bytes) ? request.max_body_bytes : nil
+        cap = nil unless cap.is_a?(Numeric) && cap.positive?
+        args = [
           "curl",
           "--silent",
           "--show-error",
@@ -891,11 +942,33 @@ unless defined?(Net::HTTP)
           "--request", request.method,
           "--header", "@#{headers.path}",
           "--output", output.path,
-          "--write-out", "%{http_code}",
-          url
+          "--write-out", "%{http_code}"
+        ]
+        args += ["--max-filesize", cap.to_i.to_s] if cap
+        args << url
+        result = OpenclashRulesStudio::Runtime.command_capture(
+          *args,
+          timeout: @open_timeout.to_f + @read_timeout.to_f + 5
         )
         code = result.status.success? ? result.output.strip.to_i : 0
-        Response.new(code, code.zero? ? "" : File.binread(output.path))
+        # Defence in depth: a curl that ignored --max-filesize
+        # must not hand back an over-cap body. Check the size
+        # before reading the file into memory.
+        if cap && !code.zero? && File.size(output.path) > cap
+          code = 0
+        end
+        response = Response.new(
+          code, code.zero? ? "" : File.binread(output.path)
+        )
+        yield response if block_given?
+        response
+      rescue OpenclashRulesStudio::Runtime::CommandTimeout
+        # curl outlived --max-time plus slack: same transport
+        # failure shape as a curl error (code 0), not an exception
+        # callers of the real Net::HTTP would never see here.
+        response = Response.new(0, "")
+        yield response if block_given?
+        response
       ensure
         output.close! if defined?(output) && output
         headers.close! if defined?(headers) && headers
@@ -905,6 +978,69 @@ unless defined?(Net::HTTP)
 end
 
 module OpenclashRulesStudio
+  # Shared provider-source policy: which provider type/format
+  # values exist, and which configured provider paths may be read
+  # from disk. One definition for the validator, the provider
+  # tester, draft-save validation and the provider-search loader,
+  # so the search path can never read a file the other layers
+  # would have rejected (a crafted draft pointing a provider at
+  # the main config or another secrets-bearing file under the
+  # OpenClash home, then fuzzy-searching its entries back out).
+  #
+  # A configured path is allowed only as
+  #   (/etc/openclash/|./)(rule_provider|proxy_provider)/<file>
+  # where <file> is a single safe filename segment with a
+  # provider extension. yaml/yml/mrs are the validator's original
+  # set; txt/list are included because text-format providers use
+  # them (the UI generates ./rule_provider/<name>.txt for text
+  # format, and the loaders probe .list/.txt for default paths) --
+  # the directory + single-segment + safe-charset rules are the
+  # security boundary, not the extension. No ".." anywhere, no
+  # other directories, no bare relative or other absolute paths.
+  # Callers still apply realpath containment inside the provider
+  # directory: the shape alone does not stop a symlink escape.
+  module ProviderPath
+    TYPES = %w[http file inline].freeze
+    FORMATS = %w[yaml text mrs].freeze
+    EXTENSIONS = %w[yaml yml mrs txt list].freeze
+    PATTERN = %r{\A(?:/etc/openclash/|\./)(rule_provider|proxy_provider)/([A-Za-z0-9._-]+\.(?:yaml|yml|mrs|txt|list))\z}.freeze
+
+    module_function
+
+    # [directory, filename] for an allowed configured path, or
+    # nil. The path is judged exactly as configured (no
+    # stripping): surrounding whitespace makes it a different,
+    # unapproved path, matching the validator's long-standing
+    # behaviour.
+    def parse(path)
+      return nil unless path.is_a?(String)
+      return nil if path.include?("..")
+
+      match = path.match(PATTERN)
+      match && [match[1], match[2]]
+    end
+
+    def allowed?(path)
+      !parse(path).nil?
+    end
+
+    # Present-and-invalid checks for draft save: a missing/empty
+    # type or format is left to the validator (Mihomo defaults
+    # format to yaml; a type-less live provider must stay
+    # editable in a draft), but a value that is present must be
+    # one the loaders understand -- an unknown type was silently
+    # treated as a file provider by the search loader.
+    def valid_type?(type)
+      TYPES.include?(type)
+    end
+
+    # Format is case/whitespace-normalised everywhere it is read
+    # (validator, loaders, renderer), so judge it normalised.
+    def valid_format?(format)
+      FORMATS.include?(format.to_s.strip.downcase)
+    end
+  end
+
   # Shared SSRF/private-address policy for the validator and provider tester.
   module PrivateAddress
     RANGES = %w[

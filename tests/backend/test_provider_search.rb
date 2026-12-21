@@ -198,4 +198,214 @@ class ProviderSearchTest < Minitest::Test
     result = search([inline("A", "domain", ["example.com"])], "zzzzzz.test")
     assert_equal [], result["results"]
   end
+
+  # B1: search must never read outside the provider whitelist,
+  # however the draft/live provider is configured. Every file
+  # below exists and would match; only whitelisted paths (and
+  # the default probe / inline payload) may be searched.
+  def test_search_enforces_provider_path_whitelist
+    Dir.mktmpdir do |root|
+      FileUtils.mkdir_p(File.join(root, "rule_provider", "sub"))
+      FileUtils.mkdir_p(File.join(root, "proxy_provider"))
+      FileUtils.mkdir_p(File.join(root, "custom"))
+      secret = "payload:\n  - '+.secret.example.com'\n"
+      File.write(File.join(root, "config.yaml"), secret)
+      File.write(File.join(root, "custom", "secret.yaml"), secret)
+      File.write(File.join(root, "rule_provider", "sub", "secret.yaml"), secret)
+      File.write(File.join(root, "rule_provider", "secret.json"), secret)
+      File.write(File.join(root, "rule_provider", "ads.yaml"),
+                 "payload:\n  - '+.ads.example.com'\n")
+      File.write(File.join(root, "proxy_provider", "proxy.yml"),
+                 "payload:\n  - '+.proxy.example.com'\n")
+      File.write(File.join(root, "rule_provider", "list.txt"),
+                 "+.text.example.com\n")
+      File.write(File.join(root, "rule_provider", "list.list"),
+                 "+.listed.example.com\n")
+      File.write(File.join(root, "rule_provider", "DefaultList.yaml"),
+                 "payload:\n  - '+.default.example.com'\n")
+
+      bad_paths = [
+        "./config.yaml", "./custom/secret.yaml",
+        "./rule_provider/sub/secret.yaml", "./rule_provider/secret.json",
+        "rule_provider/ads.yaml", "/etc/passwd.yaml",
+        "./rule_provider/../config.yaml", "./rule_provider/..yaml",
+        " ./rule_provider/ads.yaml", "./rule_provider/ads.yaml ",
+        "./rule_provider/ads.YAML", "./other_provider/ads.yaml"
+      ]
+      providers = bad_paths.each_with_index.map do |path, index|
+        { "name" => "bad#{index}", "type" => "file", "behavior" => "domain",
+          "format" => "yaml", "path" => path }
+      end
+      providers += [
+        { "name" => "ads", "type" => "http", "behavior" => "domain",
+          "format" => "yaml", "path" => "./rule_provider/ads.yaml" },
+        { "name" => "proxy", "type" => "file", "behavior" => "domain",
+          "format" => "yaml", "path" => "/etc/openclash/proxy_provider/proxy.yml" },
+        { "name" => "text", "type" => "http", "behavior" => "domain",
+          "format" => "text", "path" => "./rule_provider/list.txt" },
+        { "name" => "listed", "type" => "http", "behavior" => "domain",
+          "format" => "text", "path" => "./rule_provider/list.list" },
+        { "name" => "DefaultList", "type" => "http", "behavior" => "domain",
+          "format" => "yaml" },
+        inline("inline", "domain", ["+.inline.example.com"])
+      ]
+      result = search(providers, "example.com", root)
+
+      assert_equal ["+.ads.example.com", "+.default.example.com",
+                    "+.inline.example.com", "+.listed.example.com",
+                    "+.proxy.example.com", "+.text.example.com"],
+                   entries(result).sort
+      assert_equal bad_paths.length, result["skipped_providers"]
+      refute entries(result).any? { |entry| entry.include?("secret") }
+    end
+  end
+
+  def test_search_enforces_provider_type_and_format
+    Dir.mktmpdir do |root|
+      FileUtils.mkdir_p(File.join(root, "rule_provider"))
+      File.write(File.join(root, "rule_provider", "ads.yaml"),
+                 "payload:\n  - '+.ads.example.com'\n")
+      base = { "behavior" => "domain", "format" => "yaml",
+               "path" => "./rule_provider/ads.yaml" }
+      providers = [
+        base.merge("name" => "evil-type", "type" => "evil"),
+        base.merge("name" => "no-type"),
+        base.merge("name" => "evil-format", "type" => "file",
+                   "format" => "evil"),
+        base.merge("name" => "upper-format", "type" => "file",
+                   "format" => "YAML"),
+        { "name" => "inline-bad-path", "type" => "inline",
+          "behavior" => "domain", "path" => "./config.yaml",
+          "payload" => ["+.inline.example.com"] },
+        { "name" => "inline-bad-format", "type" => "inline",
+          "behavior" => "domain", "format" => "evil",
+          "payload" => ["+.inline.example.com"] },
+        inline("inline", "domain", ["+.inline.example.com"])
+      ]
+      result = search(providers, "example.com", root)
+
+      assert_equal %w[inline upper-format],
+                   result["results"].map { |row| row["provider"] }.sort
+      assert_equal 5, result["skipped_providers"]
+    end
+  end
+
+  def test_search_redacts_returned_entries_and_provider_names
+    providers = [
+      inline("classical", "classical",
+             ["password: syntheticsecret123.example.com"]),
+      inline("token: syntheticsecret123", "domain", ["example.com"])
+    ]
+    result = search(providers, "example.com")
+
+    assert_equal 2, result["results"].length
+    result["results"].each do |row|
+      refute_includes row["entry"], "syntheticsecret123"
+      refute_includes row["provider"], "syntheticsecret123"
+    end
+    assert_includes entries(result), "example.com"
+  end
+
+  # M-B1: one total byte budget across providers. A file that
+  # does not fit the remaining budget is refused unread
+  # (skipped + truncated) and smaller later providers still run.
+  def test_search_total_byte_budget_across_file_providers
+    Dir.mktmpdir do |root|
+      FileUtils.mkdir_p(File.join(root, "rule_provider"))
+      big = "payload:\n" + (1..40).map { |i| "  - host#{i}.example.com\n" }.join
+      File.write(File.join(root, "rule_provider", "big1.yaml"), big)
+      File.write(File.join(root, "rule_provider", "big2.yaml"), big)
+      File.write(File.join(root, "rule_provider", "small.yaml"),
+                 "payload:\n  - small.example.com\n")
+      providers = %w[big1 big2 small].map do |name|
+        { "name" => name, "type" => "http", "behavior" => "domain",
+          "format" => "yaml", "path" => "./rule_provider/#{name}.yaml" }
+      end
+      budget = big.bytesize + 100
+      result = ProviderSearch.new(providers, file_root: root,
+                                             max_total_bytes: budget)
+                             .search("example.com")
+
+      assert_equal true, result["truncated"]
+      assert_equal 1, result["skipped_providers"]
+      assert_includes entries(result), "small.example.com"
+      assert_equal %w[big1 small],
+                   result["results"].map { |row| row["provider"] }.uniq.sort
+    end
+  end
+
+  def test_search_total_byte_budget_cuts_inline_payload
+    payload = (1..10).map { |i| "host#{i}.example.com" }
+    # Each entry charges bytesize + 1; two entries fit in 40.
+    result = ProviderSearch.new([inline("A", "domain", payload)],
+                                file_root: "/nonexistent",
+                                max_total_bytes: 40)
+                           .search("example.com")
+
+    assert_equal 2, result["scanned"]
+    assert_equal true, result["truncated"]
+    assert_equal 0, result["skipped_providers"]
+  end
+
+  def test_search_budget_exhaustion_skips_remaining_providers
+    providers = [
+      inline("A", "domain", ["a.example.com"]),
+      inline("B", "domain", ["b.example.com"])
+    ]
+    result = ProviderSearch.new(providers, file_root: "/nonexistent",
+                                           max_total_bytes: 14)
+                           .search("example.com")
+
+    assert_equal ["a.example.com"], entries(result)
+    assert_equal true, result["truncated"]
+    assert_equal 1, result["skipped_providers"]
+  end
+
+  # M-B1: monotonic deadline across providers, mid-scan and in
+  # the edit-distance pass; truncated/skipped stay honest.
+  def fake_clock(values)
+    queue = values.dup
+    -> { queue.length > 1 ? queue.shift : queue.first }
+  end
+
+  def test_search_deadline_stops_before_next_provider
+    providers = [
+      inline("A", "domain", ["a.example.com"]),
+      inline("B", "domain", ["b.example.com"]),
+      inline("C", "domain", ["c.example.com"])
+    ]
+    result = ProviderSearch.new(providers, file_root: "/nonexistent",
+                                           max_seconds: 5.0,
+                                           clock: fake_clock([0.0, 0.0, 100.0]))
+                           .search("example.com")
+
+    assert_equal ["a.example.com"], entries(result)
+    assert_equal true, result["truncated"]
+    assert_equal 2, result["skipped_providers"]
+  end
+
+  def test_search_deadline_stops_mid_scan
+    payload = (1..3_000).map { |i| "host#{i}.example.com" }
+    providers = [inline("A", "domain", payload),
+                 inline("B", "domain", ["b.example.com"])]
+    result = ProviderSearch.new(providers, file_root: "/nonexistent",
+                                           max_seconds: 5.0,
+                                           clock: fake_clock([0.0, 0.0, 100.0]))
+                           .search("example.com")
+
+    assert_equal 1_024, result["scanned"]
+    assert_equal true, result["truncated"]
+    assert_equal 1, result["skipped_providers"]
+  end
+
+  def test_search_deadline_stops_edit_distance_pass
+    providers = [inline("A", "domain", ["exampel.com"])]
+    result = ProviderSearch.new(providers, file_root: "/nonexistent",
+                                           max_seconds: 5.0,
+                                           clock: fake_clock([0.0, 0.0, 100.0]))
+                           .search("example.com")
+
+    assert_equal [], result["results"]
+    assert_equal true, result["truncated"]
+  end
 end

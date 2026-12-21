@@ -54,7 +54,7 @@ test("provider refresh delegation posts name, busy-guards, reloads health", () =
   assert.doesNotMatch(handlers, /refreshProvider\s*:/);
   // Refreshing state is handed to the workspace so re-renders keep
   // the disabled spinner button instead of re-enabling it.
-  assert.match(app, /\{ refreshingProviders \}/);
+  assert.match(app, /\{ refreshingProviders, liveProviderSignatures: liveProviderBaseline \}/);
   assert.match(app, /classList\.add\("is-refreshing"\)/);
   assert.match(app, /rs-spinner/);
   assert.match(app, /\[data-action="refresh-provider"\]/);

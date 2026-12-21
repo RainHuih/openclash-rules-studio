@@ -144,7 +144,7 @@ test("restore/import lock first, resume autosave on failure, clear selection", (
   // Failure path resumes autosave; success-with-failed-load does not.
   const failureBlock = perform.slice(perform.indexOf("if (failure)"));
   assert.match(failureBlock, /resumeAutosaveIfDirty\(\)/);
-  assert.match(perform, /reloading the workspace failed/);
+  assert.match(perform, /dialog\.import\.importedReloadFailed/);
 
   // Central lock: dispatch rejects edits, render disables controls.
   assert.match(app, /if \(editLocked\(\) && isDraftEditAction\(action\.type\)\)/);
@@ -155,13 +155,13 @@ test("restore/import lock first, resume autosave on failure, clear selection", (
 test("load failure is not masked by success notices and locks editing", () => {
   const load = slice("async function load()", "\n// Another tab may have");
   assert.match(load, /loadFailed = true;/);
-  assert.match(load, /may not match the live configuration/);
+  assert.match(load, /dialog\.loadFailed/);
   assert.match(load, /return false;/);
   for (const marker of [
-    "Backup restored, but reloading the workspace failed",
-    "Draft imported, but reloading the workspace failed",
-    "Changes applied, but reloading the workspace failed",
-    "Draft discarded, but reloading the workspace failed"
+    "backups.restoreReloadFailed",
+    "dialog.import.importedReloadFailed",
+    "dialog.apply.appliedReloadFailed",
+    "dialog.discard.reloadFailed"
   ]) {
     assert.ok(app.includes(marker), marker);
   }
@@ -208,13 +208,13 @@ test("special rule ids never enter a selector; autosave failure surfaces", () =>
   assert.match(app, /error\?\.code === "duplicate_provider_name"/);
 });
 
-test("cache strings are r23.1 in app imports and main.htm", () => {
+test("cache strings are r23.2 in app imports and main.htm", () => {
   assert.doesNotMatch(app, /r21\.[1-6]/);
-  assert.match(app, /r23\.1/);
+  assert.match(app, /r23\.2/);
   assert.doesNotMatch(mainHtm, /r21\.[1-6]/);
-  assert.equal((mainHtm.match(/r23\.1/g) || []).length, 2);
+  assert.equal((mainHtm.match(/r23\.2/g) || []).length, 2);
   // Every cache-busting ?v= in every frontend module and the view
-  // is r23.1; no older leftover anywhere in the shipped frontend.
+  // is r23.2; no older leftover anywhere in the shipped frontend.
   const resources = new URL(
     "../../package/luci-app-openclash-rules-studio/root/www/luci-static/resources/openclash-rules-studio/",
     import.meta.url
@@ -226,12 +226,12 @@ test("cache strings are r23.1 in app imports and main.htm", () => {
     assert.doesNotMatch(source, /r21\.[1-6]/, name);
     for (const match of source.matchAll(/\?v=([^"']+)/g)) {
       cacheStrings += 1;
-      assert.equal(match[1], "0.1.1-r23.1", `${name}: ${match[0]}`);
+      assert.equal(match[1], "0.1.1-r23.2", `${name}: ${match[0]}`);
     }
   }
   assert.ok(cacheStrings >= 17, `only ${cacheStrings} cache strings`);
   for (const match of mainHtm.matchAll(/\?v=([^"']+)/g)) {
-    assert.equal(match[1], "0.1.1-r23.1");
+    assert.equal(match[1], "0.1.1-r23.2");
   }
 });
 
@@ -289,12 +289,12 @@ test("draft import sends base_revision and handles draft_revision conflict", () 
   // Conflict: clear notice, state refresh when no unsaved edits
   // would be discarded, reload prompt otherwise, retry guidance.
   assert.match(perform, /failure\.code === "draft_revision"/);
-  assert.match(perform, /Draft import stopped: the draft changed since/);
-  assert.match(perform, /nothing was imported/);
+  assert.match(perform, /dialog\.import\.stoppedRefreshed/);
+  assert.match(perform, /dialog\.import\.stoppedReloadFailed/);
+  assert.match(perform, /dialog\.import\.stoppedUnsaved/);
   assert.match(perform, /const attemptedRefresh = !state\.dirty;/);
   assert.match(perform, /attemptedRefresh \? await load\(\) : false/);
-  assert.match(perform, /latest draft has been reloaded/);
-  assert.match(perform, /reload the page to " \+\s*"load the latest draft before retrying the import/);
+  assert.match(perform, /attemptedRefresh/);
 });
 
 test("shadow badge names an unmanaged covering rule", () => {

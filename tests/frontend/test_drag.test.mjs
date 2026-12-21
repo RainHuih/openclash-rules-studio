@@ -135,3 +135,89 @@ test("drag wiring: pointer events, one commit, Esc cancel, select-mode off", () 
   assert.match(styleSource, /\.rs-drop-indicator \{/);
   assert.match(styleSource, /\.rs-rule-row\.is-dragging \{/);
 });
+
+test("M-F1: drag render gate queues renders until drag ends, flushes once", async () => {
+  const { createDragRenderGate } = await import(
+    "../../package/luci-app-openclash-rules-studio/root/www/luci-static/resources/openclash-rules-studio/rules.js"
+  );
+  const gate = createDragRenderGate();
+  // Idle: renders pass through, end owes nothing.
+  assert.equal(gate.request(), true);
+  assert.equal(gate.end(), false);
+  // During drag: autosave/stats/health renders queue, none pass.
+  gate.begin();
+  assert.equal(gate.isDragging(), true);
+  assert.equal(gate.request(), false);
+  assert.equal(gate.request(), false);
+  assert.equal(gate.hasPending(), true);
+  // Drag end flushes exactly one render; then idle again.
+  assert.equal(gate.end(), true);
+  assert.equal(gate.hasPending(), false);
+  assert.equal(gate.request(), true);
+  // A drag with no queued render owes no flush.
+  gate.begin();
+  assert.equal(gate.end(), false);
+});
+
+test("M-F1: app queues render() during drag and flushes on dragEnd", () => {
+  const app = read("app.js");
+  assert.match(app, /const dragRenderGate = createDragRenderGate\(\);/);
+  assert.match(app, /function render\(\) \{\s*if \(!dragRenderGate\.request\(\)\) return;/);
+  assert.match(app, /dragStart: \(\) => dragRenderGate\.begin\(\),/);
+  assert.match(app, /if \(dragRenderGate\.end\(\)\) render\(\);/);
+  // Cancelled active drag gives user feedback.
+  assert.match(app, /t\("rules\.dragCancelled"\)/);
+  const wire = rulesSource.slice(rulesSource.indexOf("function wireRuleDrag"));
+  assert.match(wire, /handlers\.dragStart\?\.\(\);/);
+  assert.match(wire, /handlers\.dragEnd\?\.\(Boolean\(active && !dropped\)\);/);
+});
+
+test("M-F2: drop zone cancels far outside, commits inside margins", async () => {
+  const { dropZoneFor, isOutsideDropZone } = await import(
+    "../../package/luci-app-openclash-rules-studio/root/www/luci-static/resources/openclash-rules-studio/rules.js"
+  );
+  const zone = dropZoneFor(
+    { left: 100, right: 500, top: 200, bottom: 600 }, 0, 400
+  );
+  // Inside the list and within the stray margins: still a drop.
+  assert.equal(isOutsideDropZone(300, 200, zone), false);
+  assert.equal(isOutsideDropZone(50, 600, zone), false);
+  assert.equal(isOutsideDropZone(300, 120, zone), false);
+  assert.equal(isOutsideDropZone(300, 690, zone), false);
+  // Far outside on any side: cancel, no clamp to first/last slot.
+  assert.equal(isOutsideDropZone(20, 400, zone), true);
+  assert.equal(isOutsideDropZone(580, 400, zone), true);
+  assert.equal(isOutsideDropZone(300, 90, zone), true);
+  assert.equal(isOutsideDropZone(300, 710, zone), true);
+  assert.equal(isOutsideDropZone(Number.NaN, 400, zone), true);
+});
+
+test("M-F2: outside release cancels with no commit; Esc/blur cancel too", () => {
+  const wire = rulesSource.slice(rulesSource.indexOf("function wireRuleDrag"));
+  // Outside clears the slot and shows the cancel state pre-release.
+  assert.match(wire, /session\.outside = isOutsideDropZone\(/);
+  assert.match(wire, /classList\.toggle\("is-drag-cancel", session\.outside\)/);
+  assert.match(wire, /classList\.toggle\("is-cancel", session\.outside\)/);
+  assert.match(wire, /if \(session\.outside\) \{\s*session\.slot = null;/);
+  // Commit requires inside + slot; outside pointerup cannot commit.
+  assert.match(wire, /commit && active && !outside && slot !== null/);
+  // Touch/keyboard cancel affordances.
+  assert.match(wire, /event\.key === "Escape" && session/);
+  assert.match(wire, /window\.addEventListener\("blur", onWindowBlur\)/);
+  assert.match(wire, /lostpointercapture/);
+  assert.match(styleSource, /\.rs-drop-indicator\.is-cancel \{ opacity: 0; \}/);
+  assert.match(styleSource, /\.rs-rule-row\.is-dragging\.is-drag-cancel/);
+});
+
+test("M-F2: long sideways drag cancels even on a full-width list", async () => {
+  const { isDragCancelOffset, DRAG_CANCEL_OFFSET_X_PX } = await import(
+    "../../package/luci-app-openclash-rules-studio/root/www/luci-static/resources/openclash-rules-studio/rules.js"
+  );
+  assert.equal(isDragCancelOffset(0), false);
+  assert.equal(isDragCancelOffset(DRAG_CANCEL_OFFSET_X_PX), false);
+  assert.equal(isDragCancelOffset(DRAG_CANCEL_OFFSET_X_PX + 1), true);
+  assert.equal(isDragCancelOffset(-DRAG_CANCEL_OFFSET_X_PX - 1), true);
+  assert.equal(isDragCancelOffset(Number.NaN), false);
+  const wire = rulesSource.slice(rulesSource.indexOf("function wireRuleDrag"));
+  assert.match(wire, /isDragCancelOffset\(event\.clientX - session\.startX\)/);
+});

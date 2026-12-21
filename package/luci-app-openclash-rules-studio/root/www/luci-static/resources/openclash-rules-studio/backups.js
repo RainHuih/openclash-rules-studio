@@ -1,6 +1,7 @@
 // Backups workspace: apply backups taken before each apply, with a
 // redacted diff against the live config and restore through the
 // same apply safety path (handled by the caller).
+import { t, tn } from "./i18n.js?v=0.1.1-r23.2";
 
 export function formatBackupSize(bytes) {
   const size = Number(bytes) || 0;
@@ -18,16 +19,16 @@ export function formatBackupTime(iso) {
 // Short change counts for a backup diff dialog. The backend diff
 // shape is {rules: [], filters: [], providers: [], identical}.
 export function backupDiffSummary(diff) {
-  if (!diff || diff.identical) return "Identical to the live configuration.";
+  if (!diff || diff.identical) return t("backups.identical");
   const parts = [];
-  const count = (entries, label) => {
+  const count = (entries, key) => {
     const length = Array.isArray(entries) ? entries.length : 0;
-    if (length) parts.push(`${length} ${label}${length === 1 ? "" : "s"} changed`);
+    if (length) parts.push(tn(key, length));
   };
-  count(diff.rules, "rule");
-  count(diff.providers, "provider");
-  count(diff.filters, "filter");
-  return parts.length ? parts.join(" · ") : "Configuration text differs.";
+  count(diff.rules, "backups.rulesChanged");
+  count(diff.providers, "backups.providersChanged");
+  count(diff.filters, "backups.filtersChanged");
+  return parts.length ? parts.join(" · ") : t("backups.textDiffers");
 }
 
 // While the list is loading or failed to load, the rows on screen
@@ -46,11 +47,11 @@ export function renderBackupsWorkspace(view, handlers) {
   root.innerHTML = `
     <div class="rs-toolbar">
       <div>
-        <h3 id="rs-backups-title">Backups</h3>
-        <p class="rs-muted">Saved automatically before each apply. Restoring runs the same validation, reload and rollback checks as applying.</p>
+        <h3 id="rs-backups-title">${t("backups.title")}</h3>
+        <p class="rs-muted">${t("backups.subtitle")}</p>
       </div>
       <div class="rs-actions">
-        <button class="cbi-button" data-refresh-backups type="button">Refresh</button>
+        <button class="cbi-button" data-refresh-backups type="button">${t("common.refresh")}</button>
       </div>
     </div>
     <p class="rs-form-status" data-backups-status role="status" aria-live="polite"></p>
@@ -62,9 +63,9 @@ export function renderBackupsWorkspace(view, handlers) {
   const backups = Array.isArray(view.backups) ? view.backups : [];
 
   if (view.phase === "loading") {
-    status.textContent = "Loading backups…";
+    status.textContent = t("backups.loading");
   } else if (view.phase === "error") {
-    status.textContent = view.error || "Backups could not be loaded.";
+    status.textContent = view.error || t("backups.loadFailed");
     status.dataset.level = "error";
   } else if (view.phase === "ready" && view.result) {
     status.textContent = view.result;
@@ -73,7 +74,7 @@ export function renderBackupsWorkspace(view, handlers) {
   if (view.phase === "ready" && !backups.length) {
     const empty = document.createElement("div");
     empty.className = "rs-empty";
-    empty.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M12 3v12m0 0 4-4m-4 4-4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg><p>No backups yet. One is saved before each apply.</p>';
+    empty.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M12 3v12m0 0 4-4m-4 4-4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg><p>${t("backups.empty")}</p>`;
     list.appendChild(empty);
   }
 
@@ -94,16 +95,16 @@ export function renderBackupsWorkspace(view, handlers) {
     const diffButton = document.createElement("button");
     diffButton.type = "button";
     diffButton.className = "cbi-button";
-    diffButton.textContent = "Diff";
+    diffButton.textContent = t("backups.diff");
     diffButton.disabled = backupActionsDisabled(view);
-    diffButton.setAttribute("aria-label", `Show diff for backup from ${formatBackupTime(backup.time)}`);
+    diffButton.setAttribute("aria-label", t("backups.diffAria", { time: formatBackupTime(backup.time) }));
     diffButton.addEventListener("click", () => handlers.diff?.(backup));
     const restoreButton = document.createElement("button");
     restoreButton.type = "button";
     restoreButton.className = "cbi-button cbi-button-apply";
-    restoreButton.textContent = view.restoringId === backup.id ? "Restoring…" : "Restore";
+    restoreButton.textContent = view.restoringId === backup.id ? t("backups.restoring") : t("backups.restore");
     restoreButton.disabled = backupActionsDisabled(view);
-    restoreButton.setAttribute("aria-label", `Restore backup from ${formatBackupTime(backup.time)}`);
+    restoreButton.setAttribute("aria-label", t("backups.restoreAria", { time: formatBackupTime(backup.time) }));
     restoreButton.addEventListener("click", () => handlers.restore?.(backup));
     actions.append(diffButton, restoreButton);
     row.append(info, actions);

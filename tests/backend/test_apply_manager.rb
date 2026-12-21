@@ -47,6 +47,14 @@ class ApplyManagerTest < Minitest::Test
     %w[FAKE_OPENCLASH_STATE CORE_EXIT RESTART_FAIL_FIRST FAKE_PROVIDER_STATUS FAKE_PROVIDER_STATUSES FAKE_HEALTH_STATUS FAKE_HEALTH_FAIL_FIRST].each { |key| ENV.delete(key) }
   end
 
+  # M-B2: the apply-time provider refresh encoder must not emit
+  # a bare dot segment either.
+  def test_refresh_encoder_encodes_dot_segments
+    assert_equal "%2E", @manager.send(:encode_path_segment, ".")
+    assert_equal "%2E%2E", @manager.send(:encode_path_segment, "..")
+    assert_equal "my.list", @manager.send(:encode_path_segment, "my.list")
+  end
+
   def test_core_failure_restores_every_managed_file
     before = [read_rules, read_filters]
     ENV["CORE_EXIT"] = "1"

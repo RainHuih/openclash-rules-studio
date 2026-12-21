@@ -56,6 +56,37 @@ class ValidatorTest < Minitest::Test
     assert_equal [], @validator.validate(draft, ["DIRECT"])
   end
 
+  # The shared ProviderPath whitelist: text-format extensions
+  # under either provider directory are legitimate (the UI
+  # generates ./rule_provider/<name>.txt); anything outside the
+  # two directories, in a subdirectory, or with another
+  # extension is not.
+  def test_provider_path_whitelist_extensions_and_directories
+    %w[
+      ./rule_provider/a.yaml ./rule_provider/a.yml ./rule_provider/a.mrs
+      ./rule_provider/a.txt ./rule_provider/a.list
+      ./proxy_provider/a.yaml /etc/openclash/proxy_provider/a.txt
+    ].each do |path|
+      draft = base_draft(
+        "providers" => [provider("P", "file", nil, path)]
+      )
+      codes = @validator.validate(draft, ["DIRECT"]).map { |f| f["code"] }
+      refute_includes codes, "invalid_provider_path", path
+    end
+
+    %w[
+      ./config.yaml ./custom/a.yaml ./rule_provider/sub/a.yaml
+      ./rule_provider/a.json rule_provider/a.yaml
+      ./rule_provider/../config.yaml ./rule_provider/a.YAML
+    ].each do |path|
+      draft = base_draft(
+        "providers" => [provider("P", "file", nil, path)]
+      )
+      codes = @validator.validate(draft, ["DIRECT"]).map { |f| f["code"] }
+      assert_includes codes, "invalid_provider_path", path
+    end
+  end
+
   def test_rejects_extra_override_http_path_and_injection_fields
     draft = base_draft(
       "rules" => [

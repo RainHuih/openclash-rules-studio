@@ -252,6 +252,25 @@ class RefreshRuleProviderTest < Minitest::Test
     assert_equal 30, captured[:read_timeout]
   end
 
+  # M-B2: "." / ".." must not survive as bare dot segments --
+  # dot-segment removal would collapse the refresh URL onto a
+  # different controller endpoint. Dotted names stay readable.
+  def test_refresh_encodes_dot_segment_names
+    { "." => "/providers/rules/%2E",
+      ".." => "/providers/rules/%2E%2E",
+      "..." => "/providers/rules/...",
+      "my.list" => "/providers/rules/my.list",
+      ".hidden" => "/providers/rules/.hidden" }.each do |name, path|
+      client, captured = stubbed_client(Response.new("204", ""))
+      result = client.refresh_rule_provider(name)
+      assert_equal true, result["ok"], name
+      assert_equal path, captured[:request].path, name
+    end
+    assert_equal "%2E", OpenclashRulesStudio::Runtime.encode_path_segment(".")
+    assert_equal "%2E%2E",
+                 OpenclashRulesStudio::Runtime.encode_path_segment("..")
+  end
+
   def test_refresh_error_codes
     {
       nil => "controller_unavailable",

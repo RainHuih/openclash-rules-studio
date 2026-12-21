@@ -3,9 +3,9 @@ require_relative "file_editor"
 
 module OpenclashRulesStudio
   class Validator
-    PROVIDER_TYPES = %w[http file inline].freeze
+    PROVIDER_TYPES = ProviderPath::TYPES
     BEHAVIORS = %w[domain ipcidr classical].freeze
-    FORMATS = %w[yaml text mrs].freeze
+    FORMATS = ProviderPath::FORMATS
     BUILTIN_TARGETS = %w[DIRECT REJECT REJECT-DROP PASS COMPATIBLE].freeze
     PRIVATE_RANGES = PrivateAddress::RANGES
     CONTROL = /[\x00-\x1f\x7f]/.freeze
@@ -276,11 +276,7 @@ module OpenclashRulesStudio
     end
 
     def validate_provider_path(path, prefix, findings)
-      allowed = path.match?(
-        %r{\A(?:/etc/openclash/|\./)(rule_provider|proxy_provider)/[A-Za-z0-9._-]+\.(?:ya?ml|mrs)\z}
-      )
-      allowed &&= !path.include?("..")
-      return if allowed
+      return if ProviderPath.allowed?(path)
 
       findings << finding(
         "error",
@@ -320,13 +316,22 @@ module OpenclashRulesStudio
       value.include?(",") || value.match?(CONTROL)
     end
 
-    def unsafe_provider_name?(name)
+    # Shared with the application layer's provider-refresh entry
+    # check: "." / ".." are dot segments in the controller URL,
+    # separators smuggle extra path, surrounding whitespace can
+    # never be the exact configured name.
+    def self.unsafe_provider_name?(name)
+      name = name.to_s
       name.match?(CONTROL) ||
         name.include?("/") ||
         name.include?("\\") ||
         name == "." ||
         name == ".." ||
         name != name.strip
+    end
+
+    def unsafe_provider_name?(name)
+      self.class.unsafe_provider_name?(name)
     end
 
     def finding(level, path, code, message)

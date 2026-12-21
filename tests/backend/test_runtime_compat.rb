@@ -58,6 +58,94 @@ class RuntimeCompatTest < Minitest::Test
     assert_includes stdout, "runtime-compat-ok"
   end
 
+  # M-B3 (router shim): a request carrying max_body_bytes makes
+  # curl abort past the cap (--max-filesize), an over-cap body
+  # is a transport failure even if curl ignored the cap, the
+  # block form streams via read_body, and read_timeout= shrinks
+  # curl's --max-time. Uncapped requests are unchanged.
+  def test_net_http_shim_body_cap_and_block_form
+    script = <<~RUBY
+      require "tmpdir"
+      require "fileutils"
+      ENV["RULES_STUDIO_FORCE_COMPAT"] = "1"
+      %i[FileUtils JSON IPAddr Net Open3 Resolv SecureRandom Set Tempfile URI].each do |name|
+        Object.send(:remove_const, name) if Object.const_defined?(name)
+      end
+      require #{File.join(LIB, "runtime").inspect}
+
+      # Manual temp dir: Dir.mktmpdir's cleanup needs the real
+      # FileUtils, which the compat shim replaces.
+      dir = File.join(Dir.tmpdir, "rules-studio-shim-test-\#{Process.pid}")
+      args_path = File.join(dir, "curl-args")
+      FileUtils.mkdir_p(dir)
+      begin
+        File.write(File.join(dir, "curl"), <<~SH)
+          #!/bin/sh
+          printf '%s\\n' "$@" > "$FAKE_CURL_ARGS"
+          out=""; cap=""
+          while [ $# -gt 0 ]; do
+            case "$1" in
+              --output) out="$2"; shift 2 ;;
+              --max-filesize) cap="$2"; shift 2 ;;
+              *) shift ;;
+            esac
+          done
+          head -c "$FAKE_BODY_BYTES" /dev/zero | tr '\\\\000' 'x' > "$out"
+          if [ -n "$cap" ] && [ "$FAKE_BODY_BYTES" -gt "$cap" ] && [ -z "$FAKE_IGNORE_CAP" ]; then
+            exit 63
+          fi
+          printf '200'
+        SH
+        File.chmod(0o755, File.join(dir, "curl"))
+        ENV["PATH"] = "\#{dir}:\#{ENV["PATH"]}"
+        ENV["FAKE_CURL_ARGS"] = args_path
+
+        fetch = lambda do |cap, body_bytes, ignore_cap = false|
+          ENV["FAKE_BODY_BYTES"] = body_bytes.to_s
+          ENV["FAKE_IGNORE_CAP"] = ignore_cap ? "1" : nil
+          chunks = []
+          response = nil
+          Net::HTTP.start("example.com", 443, use_ssl: true,
+                          open_timeout: 5, read_timeout: 8) do |http|
+            http.read_timeout = 2.5
+            request = Net::HTTP::Get.new("/repos/example/releases/latest")
+            request.max_body_bytes = cap if cap
+            response = http.request(request) do |res|
+              res.read_body { |chunk| chunks << chunk }
+            end
+          end
+          [response, chunks.join, File.read(args_path).lines.map(&:strip)]
+        end
+
+        response, streamed, args = fetch.call(10, 5)
+        raise "capped ok code" unless response.code == 200
+        raise "capped ok body" unless response.body == "xxxxx"
+        raise "streamed body" unless streamed == "xxxxx"
+        raise "max-filesize arg" unless args.each_cons(2).include?(["--max-filesize", "10"])
+        raise "max-time shrunk" unless args.each_cons(2).include?(["--max-time", "2.5"])
+
+        response, _streamed, _args = fetch.call(10, 50)
+        raise "curl cap abort is code 0" unless response.code.zero? && response.body.empty?
+
+        response, _streamed, _args = fetch.call(10, 50, true)
+        raise "shim cap defence is code 0" unless response.code.zero? && response.body.empty?
+
+        response, _streamed, args = fetch.call(nil, 50)
+        raise "uncapped ok" unless response.code == 200 && response.body.bytesize == 50
+        raise "uncapped has no max-filesize" if args.include?("--max-filesize")
+      ensure
+        FileUtils.rm_f(File.join(dir, "curl"))
+        FileUtils.rm_f(args_path)
+        Dir.rmdir(dir) rescue nil
+      end
+      puts "net-http-shim-cap-ok"
+    RUBY
+    stdout, stderr, status = Open3.capture3(RbConfig.ruby, "-e", script)
+
+    assert status.success?, stderr
+    assert_includes stdout, "net-http-shim-cap-ok"
+  end
+
   def test_safe_load_supports_the_older_psych_signature
     script = <<~RUBY
       require "yaml"

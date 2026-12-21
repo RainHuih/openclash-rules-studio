@@ -436,7 +436,7 @@ test("Rules toolbar is one row with Export/Import in the Draft menu", () => {
   assert.match(style, /@media \(max-width: 720px\) \{\s*\.rs-rule-toolbar-actions \{ flex-wrap: wrap; \}/);
 });
 
-test("no local const shadows imported tabLabel (TDZ crash on device)", async () => {
-  const app = await readFile(new URL("../../package/luci-app-openclash-rules-studio/root/www/luci-static/resources/openclash-rules-studio/app.js", import.meta.url), "utf8");
+test("no local const shadows imported tabLabel (TDZ crash on device)", () => {
+  const app = readFileSync(new URL("../../package/luci-app-openclash-rules-studio/root/www/luci-static/resources/openclash-rules-studio/app.js", import.meta.url), "utf8");
   assert.doesNotMatch(app, /const tabLabel\s*=/);
 });

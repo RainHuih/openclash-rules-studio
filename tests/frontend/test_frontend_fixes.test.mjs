@@ -208,13 +208,13 @@ test("special rule ids never enter a selector; autosave failure surfaces", () =>
   assert.match(app, /error\?\.code === "duplicate_provider_name"/);
 });
 
-test("cache strings are r23.5 in app imports and main.htm", () => {
+test("cache strings are r23.6 in app imports and main.htm", () => {
   assert.doesNotMatch(app, /r21\.[1-6]/);
-  assert.match(app, /r23.5/);
+  assert.match(app, /r23.6/);
   assert.doesNotMatch(mainHtm, /r21\.[1-6]/);
-  assert.equal((mainHtm.match(/r23.5/g) || []).length, 2);
+  assert.equal((mainHtm.match(/r23.6/g) || []).length, 2);
   // Every cache-busting ?v= in every frontend module and the view
-  // is r23.5; no older leftover anywhere in the shipped frontend.
+  // is r23.6; no older leftover anywhere in the shipped frontend.
   const resources = new URL(
     "../../package/luci-app-openclash-rules-studio/root/www/luci-static/resources/openclash-rules-studio/",
     import.meta.url
@@ -226,12 +226,12 @@ test("cache strings are r23.5 in app imports and main.htm", () => {
     assert.doesNotMatch(source, /r21\.[1-6]/, name);
     for (const match of source.matchAll(/\?v=([^"']+)/g)) {
       cacheStrings += 1;
-      assert.equal(match[1], "0.1.1-r23.5", `${name}: ${match[0]}`);
+      assert.equal(match[1], "0.1.1-r23.6", `${name}: ${match[0]}`);
     }
   }
   assert.ok(cacheStrings >= 17, `only ${cacheStrings} cache strings`);
   for (const match of mainHtm.matchAll(/\?v=([^"']+)/g)) {
-    assert.equal(match[1], "0.1.1-r23.5");
+    assert.equal(match[1], "0.1.1-r23.6");
   }
 });
 
@@ -434,4 +434,9 @@ test("Rules toolbar is one row with Export/Import in the Draft menu", () => {
   // .rs-rule-toolbar-actions wrap left is inside the <=720px block.
   assert.equal((style.match(/\.rs-rule-toolbar-actions \{ flex-wrap: wrap; \}/g) || []).length, 1);
   assert.match(style, /@media \(max-width: 720px\) \{\s*\.rs-rule-toolbar-actions \{ flex-wrap: wrap; \}/);
+});
+
+test("no local const shadows imported tabLabel (TDZ crash on device)", async () => {
+  const app = await readFile(new URL("../../package/luci-app-openclash-rules-studio/root/www/luci-static/resources/openclash-rules-studio/app.js", import.meta.url), "utf8");
+  assert.doesNotMatch(app, /const tabLabel\s*=/);
 });

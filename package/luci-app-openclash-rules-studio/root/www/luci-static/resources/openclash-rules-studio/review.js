@@ -1,4 +1,4 @@
-import { t } from "./i18n.js?v=0.1.1-r23.5";
+import { t } from "./i18n.js?v=0.1.1-r23.6";
 
 function list(value) {
   return Array.isArray(value) ? value : [];

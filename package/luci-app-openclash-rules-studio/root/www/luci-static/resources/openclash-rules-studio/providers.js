@@ -1,4 +1,4 @@
-import { t, tn } from "./i18n.js?v=0.1.1-r23.5";
+import { t, tn } from "./i18n.js?v=0.1.1-r23.6";
 
 export const PROVIDER_FORMATS = ["yaml", "text", "mrs"];
 export const PROVIDER_TYPES = ["http", "file", "inline"];

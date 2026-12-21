@@ -1,7 +1,7 @@
 // Rule hit tester: enter a domain or IP (optional :port), see the
 // first definite matching rule and its target, plus any earlier
 // rules that could not be evaluated locally (GEOIP, RULE-SET, ...).
-import { t } from "./i18n.js?v=0.1.1-r23.5";
+import { t } from "./i18n.js?v=0.1.1-r23.6";
 
 // Sequence gate for exact hit tests. begin(query) starts a test
 // and returns its sequence; inputChanged(query) records newer
